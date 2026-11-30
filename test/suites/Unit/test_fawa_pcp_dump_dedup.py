@@ -287,6 +287,7 @@ def _run_wait_for_save(owner_rank, owner_size, *, wa_block_wise):
         wa_dump_block_wise=wa_block_wise,
         dump_owner_rank=owner_rank,
         dump_owner_size=owner_size,
+        _failure_req_ids=set(),
         tp_dump_tasks={},
         file_size={"FA": 1, "WA": 1},
         _get_connector_metadata=lambda: metadata,

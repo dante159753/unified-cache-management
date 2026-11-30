@@ -1665,6 +1665,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                     _submit_dump_task=submit,
                     tp_size=tp_size,
                     tp_rank=rank,
+                    _failure_req_ids=set(),
                     tp_dump_tasks={},
                     file_size={"FA": 4096, "WA": 0},
                 )

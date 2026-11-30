@@ -2288,6 +2288,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             "connector_load_wait_errors_total",
             affected_block_ids,
         )
+        self._failure_req_ids.add(request_id)
         self._connector_worker_meta.mark_failed(request_id)
 
     def _record_fawa_load_error(
@@ -2651,6 +2652,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             for request_id, request in metadata.request_meta.items():
                 if not request.dump_keys:
                     continue
+                if request_id in self._failure_req_ids:
+                    # Keep chunk-wise WA ring assignment aligned across ranks even
+                    # when only a subset of workers hit a load failure.
+                    wa_dump_ring_idx += 1
+                    continue
                 dump_request_ids += (request_id,)
                 key_slice = self._get_mla_dump_slice(request.dump_hash_start)
                 tp_dump_keys = request.dump_keys[key_slice]
@@ -2719,7 +2725,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 wa_dump_ring_idx += 1
         else:
             for request_id, request in metadata.request_meta.items():
-                if not request.dump_keys:
+                if not request.dump_keys or request_id in self._failure_req_ids:
                     continue
                 dump_request_ids += (request_id,)
                 fa_dump_blocks_by_request[request_id] = set(request.dump_keys)

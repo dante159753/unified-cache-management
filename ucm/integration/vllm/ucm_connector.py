@@ -1756,6 +1756,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
         # invalid block ids due to load errors
         self._invalid_block_ids: set[int] = set()
+        self._failure_req_ids: set[str] = set()
         self._async_dump_req_ids: set[str] = set()
         self._pending_dump_tasks: list[PendingDumpTask] = []
         request_async_configured = bool(
@@ -2465,6 +2466,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
             if len(dispatch_meta.dump_block_ids[0]) > 0
         )
 
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        super().bind_connector_metadata(connector_metadata)
+        self._failure_req_ids.clear()
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, UCMConnectorMetadata)
@@ -2543,6 +2548,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 )
                 self._connector_worker_meta.mark_failed(request_id)
                 if sync_load:
+                    self._failure_req_ids.add(request_id)
                     num_loaded_block -= len(ucm_block_ids)
                 if request.load_async:
                     self._finished_async_load_req_ids.add(request_id)
@@ -2560,6 +2566,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                     metadata.request_meta[request_id].load_block_ids[1]
                     + metadata.request_meta[request_id].dump_block_ids[1],
                 )
+                self._failure_req_ids.add(request_id)
                 self._connector_worker_meta.mark_failed(request_id)
                 num_loaded_block -= request_to_load_blocks.get(request_id, 0)
 
@@ -2694,7 +2701,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
         dump_request_ids: set[str] = set()
         block_ids_by_request: dict[str, set[bytes]] = {}
         for request_id, request in metadata.request_meta.items():
-            if len(request.dump_block_ids[0]) == 0:
+            if (
+                len(request.dump_block_ids[0]) == 0
+                or request_id in self._failure_req_ids
+            ):
                 continue
 
             ucm_block_ids, vllm_block_ids = self._get_rank_dump_blocks(request)
@@ -3229,6 +3239,8 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 )
                 self._failure_req_ids.add(request_id)
                 self._connector_worker_meta.mark_failed(request_id)
+                self.dump_total_ptrs = None
+                self._rank_consistency.abort_dump(request_id)
         if submitted:
             self._layerwise_load_start_by_layer[layer_id] = load_start
 
@@ -3306,6 +3318,8 @@ class UCMLayerWiseConnector(UCMDirectConnector):
                 )
                 self._connector_worker_meta.mark_failed(request_id)
                 self._failure_req_ids.add(request_id)
+                self.dump_total_ptrs = None
+                self._rank_consistency.abort_dump(request_id)
             else:
                 self._layerwise_load_bytes += (
                     len(metadata.request_meta[request_id].load_block_ids[0])
@@ -3357,7 +3371,10 @@ class UCMLayerWiseConnector(UCMDirectConnector):
             return
 
         for request_id, request in metadata.request_meta.items():
-            if len(request.dump_block_ids[0]) == 0:
+            if (
+                len(request.dump_block_ids[0]) == 0
+                or request_id in self._failure_req_ids
+            ):
                 continue
 
             ucm_block_ids, vllm_block_ids = self._get_rank_dump_blocks(request)

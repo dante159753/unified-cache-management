@@ -272,7 +272,9 @@ def test_direct_load_splits_shared_and_private_tasks_and_drains_failures(
         if failure == f"wait_{task.label}":
             raise RuntimeError("wait failed")
 
-    connector._rank_consistency = SimpleNamespace(submit_load=submit, wait_load=wait)
+    connector._rank_consistency = SimpleNamespace(
+        submit_load=submit, wait_load=wait, abort_dump=lambda _req_id: None
+    )
     connector.start_load_kv(SimpleNamespace())
     connector.device.synchronize.assert_called_once()
     assert submissions[0] == (
@@ -1131,7 +1133,9 @@ def test_glm_preload_waits_all_state_rows_before_returning(
             if block in memory[task.row]:
                 memory[task.row][block] = key
 
-    connector._rank_consistency = SimpleNamespace(submit_load=submit, wait_load=wait)
+    connector._rank_consistency = SimpleNamespace(
+        submit_load=submit, wait_load=wait, abort_dump=lambda _req_id: None
+    )
     connector.start_load_kv(SimpleNamespace())
     assert events == [
         ("sync",),

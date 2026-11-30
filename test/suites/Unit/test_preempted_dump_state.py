@@ -66,6 +66,7 @@ def connector():
     exec(compile(ast.fix_missing_locations(module), str(SOURCE), "exec"), ns)
     obj = ns["UCMDirectConnector"]()
     obj._async_dump_req_ids = {"r", "other"}
+    obj._failure_req_ids = set()
     obj._pending_dump_tasks = []
     obj._rank_consistency = Mock()
     obj._poll_pending_load_tasks = Mock(return_value={"r"})

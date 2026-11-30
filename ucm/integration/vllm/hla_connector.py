@@ -2579,6 +2579,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             self._invalid_block_ids.update(request_meta.load_block_ids[1])
         self._failure_req_ids.add(request_id)
         self._connector_worker_meta.mark_failed(request_id)
+        self._dump_plan = None
+        self._rank_consistency.abort_dump(request_id)
 
     def _reset_transfer_state(self) -> None:
         """Per-step reset of the worker-side load/dump transfer state."""
@@ -2659,7 +2661,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         dump_request_ids: set[str] = set()
         block_ids_by_request: dict[str, set[bytes]] = {}
         for request_id, request in metadata.request_meta.items():
-            if len(request.dump_block_ids[0]) == 0:
+            if (
+                len(request.dump_block_ids[0]) == 0
+                or request_id in self._failure_req_ids
+            ):
                 continue
             dump_request_ids.add(request_id)
             n = getattr(request, "dump_full_attn_count", 0)
@@ -3430,6 +3435,9 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         if self._dump_plan is not None:
             self._submit_unowned_slot_dumps()
             self._submit_commit_dump()
+        submitted_request_ids = set().union(
+            *(task.request_ids for task in self._dump_tasks)
+        )
         self._wait_dump_tasks()
 
         self._record_load_bytes()
@@ -3442,7 +3450,9 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
             self._waited_group_slots.clear()
             return
 
-        dump_request_ids = self._dump_plan[3] if self._dump_plan is not None else set()
+        dump_request_ids = submitted_request_ids
+        if self._dump_plan is not None:
+            dump_request_ids = dump_request_ids | self._dump_plan[3]
         self._rank_consistency.finish_dump(dump_request_ids)
         if self._save_bytes_total > 0:
             ucmmetrics.update_stats({"save_bytes_total": self._save_bytes_total})

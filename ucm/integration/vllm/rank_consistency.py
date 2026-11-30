@@ -290,6 +290,21 @@ class RankConsistencyManager:
             )
             self._dump_succeeded_blocks.update(block_ids - failed_block_ids)
 
+    def abort_dump(self, request_id: str) -> None:
+        """Mark already-submitted dump blocks for a request as failed.
+
+        Used when a layerwise load fails mid-forward after earlier layers
+        already submitted dump tasks, so finish_dump() will not report
+        incomplete or corrupted blocks as succeeded.
+        """
+        if not self.enabled:
+            return
+        block_ids = self._dump_blocks_by_request.get(request_id)
+        if block_ids:
+            self._dump_failed_blocks_by_request.setdefault(request_id, set()).update(
+                block_ids
+            )
+
     def update_worker_meta(self, worker_meta: Any) -> None:
         """Move worker events into metadata that will be sent to scheduler."""
         if not self.enabled:
