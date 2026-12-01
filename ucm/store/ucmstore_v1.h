@@ -130,6 +130,20 @@ public:
     virtual void Prefetch(const Detail::BlockId* blocks, size_t num) = 0;
 
     /**
+     * @brief Hint the store to prefetch specific shards into high-speed cache.
+     *
+     * Non-blocking and fire-and-forget. When distributeBackendLoad is true on a
+     * shared/partitioned cache, each local rank prefetches only its owned slice.
+     */
+    virtual void PrefetchShards(const Detail::Shard* shards, size_t num,
+                                bool distributeBackendLoad = false)
+    {
+        (void)shards;
+        (void)num;
+        (void)distributeBackendLoad;
+    }
+
+    /**
      * @brief Check whether this store's own read/write path is healthy.
      *
      * Overrides must use bounded I/O and clean up any temporary data they create.

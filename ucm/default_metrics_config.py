@@ -1456,6 +1456,96 @@ _HISTOGRAM_METRICS = [
         "End-to-end LOOKUP batch duration across the full server-side request lifecycle: from requestQueue push to response-transfer terminal state, or the record leaving the Poller on a permanent response failure (ms)",
         [0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000],
     ),
+    (
+        "scatter_task_queue_depth",
+        "ScatterStore tasks retained by one Store after enqueue",
+        [1, 2, 4, 8, 16, 32, 64, 128],
+    ),
+    (
+        "scatter_task_queue_wait_ms",
+        "Time from ScatterStore task submission until its shared runtime starts it (ms)",
+        [0, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500],
+    ),
+    (
+        "scatter_load_windows",
+        "Number of windows processed by one ScatterStore load task",
+        [0, 1, 2, 4, 8, 16, 32, 64],
+    ),
+    (
+        "scatter_load_prefetch_ms",
+        "Time spent submitting shard-level backend prefetch for one ScatterStore load task (ms)",
+        [0, 0.01, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100],
+    ),
+    (
+        "scatter_load_slot_reclaim_wait_ms",
+        "Time blocked reclaiming a load slot whose completion event has not fired (ms)",
+        [0, 0.01, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50],
+    ),
+    (
+        "scatter_load_backend_submit_ms",
+        "Total backend load submission time for one ScatterStore load task (ms)",
+        [0, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50],
+    ),
+    (
+        "scatter_load_backend_wait_ms",
+        "Total time one ScatterStore load task waits for inner Cache or Posix loads (ms)",
+        [0, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500],
+    ),
+    (
+        "scatter_load_metadata_ms",
+        "Total host time copying destination KV addresses to device for one load task (ms)",
+        [0, 0.01, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100],
+    ),
+    (
+        "scatter_load_kernel_submit_ms",
+        "Total CPU time launching CompactCopy scatter kernels for one load task (ms)",
+        [0.01, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100],
+    ),
+    (
+        "scatter_load_kernel_device_ms",
+        "Sampled device execution time for CompactCopy scatter in one load task (ms)",
+        [0, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100],
+    ),
+    (
+        "scatter_load_sync_ms",
+        "Final completion-stream synchronization time after scatter kernels (ms)",
+        [0, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200],
+    ),
+    (
+        "scatter_load_total_ms",
+        "ScatterStore load runtime duration excluding shared FIFO wait (ms)",
+        [0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500],
+    ),
+    (
+        "scatter_dump_windows",
+        "Number of windows processed by one ScatterStore dump task",
+        [0, 1, 2, 4, 8, 16, 32, 64],
+    ),
+    (
+        "scatter_dump_kernel_submit_ms",
+        "Total CPU time copying source addresses and launching CompactCopy gather kernels (ms)",
+        [0, 0.01, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50],
+    ),
+    (
+        "scatter_dump_backend_submit_ms",
+        "Total backend dump submission time for one ScatterStore dump task (ms)",
+        [0, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50],
+    ),
+    (
+        "scatter_dump_backend_wait_ms",
+        "Total backend wait time for one ScatterStore dump task (ms)",
+        [0, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500],
+    ),
+    (
+        "scatter_dump_sync_ms",
+        "Final ScatterStore dump stream synchronization time (ms)",
+        [0, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100],
+    ),
+    (
+        "scatter_dump_total_ms",
+        "ScatterStore dump runtime duration excluding shared FIFO wait (ms)",
+        [0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500],
+    ),
 ]
 
 

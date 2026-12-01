@@ -84,6 +84,12 @@ public:
     {
         bufferMgr_.Prefetch(blocks, num);
     }
+    void PrefetchShards(const Detail::Shard* shards, size_t num,
+                        bool distributeBackendLoad = false) override
+    {
+        if (!transEnable_) { return; }
+        transMgr_.PrefetchShards(shards, num, distributeBackendLoad);
+    }
     Expected<Detail::TaskHandle> Load(Detail::TaskDesc task) override
     {
         if (!transEnable_) { return Status::Error("transfer is not enabled"); }

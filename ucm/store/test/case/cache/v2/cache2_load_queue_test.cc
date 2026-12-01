@@ -161,6 +161,16 @@ public:
         slots_.emplace(key, slotIdx);
         return Handle{this, slotIdx, true, HostAccessibleOf(key)};
     }
+    std::optional<Handle> TryGet(const UC::Detail::BlockId& blockId, size_t offset,
+                                 bool allowReserved = false,
+                                 size_t preferredRank = UC::Cache2::kInvalid)
+    {
+        std::lock_guard<std::mutex> lock(tryGetMutex_);
+        auto res = Get(blockId, offset, allowReserved, preferredRank,
+                       std::chrono::milliseconds{0});
+        if (!res) { return std::nullopt; }
+        return std::move(res).Value();
+    }
     void Prealloc(const UC::Detail::BlockId& blockId, size_t offset, bool allowReserved = false,
                   size_t preferredRank = UC::Cache2::kInvalid)
     {
@@ -215,6 +225,7 @@ private:
     std::atomic<size_t> markedFailed_{0};
     std::vector<GetCall> getCalls_{};
     std::vector<PreallocCall> preallocCalls_{};
+    std::mutex tryGetMutex_{};
 };
 
 class FakeStream {
@@ -1313,6 +1324,67 @@ TEST_F(UCCache2LoadQueueTest, CloseCompletesWhenRunningQueueFullAndMidTaskBuffer
     EXPECT_TRUE(failureSet_.Contains(task->id));
     EXPECT_EQ(task->FailureStatus(), UC::Status::Timeout());
     EXPECT_TRUE(AwaitTrue([this] { return buffer_.LiveHandles() == 0; }));
+}
+
+TEST_F(UCCache2LoadQueueTest, PrefetchShardsFillsColdShardsAndMarksReady)
+{
+    TestedQueue loadQ;
+    ASSERT_TRUE(loadQ.Setup(config_, &failureSet_, &buffer_).Success());
+
+    const auto blockA = TypesHelper::MakeBlockIdRandomly();
+    const auto blockB = TypesHelper::MakeBlockIdRandomly();
+    buffer_.SetExisting(blockA, SlotState::Ready);
+
+    EXPECT_CALL(backend_, Load).WillOnce(testing::Invoke([](UC::Detail::TaskDesc desc) {
+        EXPECT_EQ(desc.size(), 1U);
+        return UC::Expected<UC::Detail::TaskHandle>(NextBackendHandle());
+    }));
+    EXPECT_CALL(backend_, Check).WillOnce(testing::Return(true));
+    EXPECT_CALL(backend_, Wait).WillOnce(testing::Return(UC::Status::OK()));
+
+    std::vector<UC::Detail::Shard> shards{
+        {blockA, 0, {}},
+        {blockB, 2, {}},
+    };
+    loadQ.PrefetchShards(shards.data(), shards.size(), false);
+
+    EXPECT_TRUE(AwaitTrue([this] { return buffer_.MarkedReady() == 1; }));
+    EXPECT_TRUE(AwaitTrue([this] { return buffer_.LiveHandles() == 0; }));
+}
+
+TEST_F(UCCache2LoadQueueTest, PrefetchShardsPartitionsSlicesWhenDistributed)
+{
+    TestedQueue loadQ;
+    auto config = config_;
+    config.deviceId = 1;
+    config.localRankSize = 4;
+    ASSERT_TRUE(loadQ.Setup(config, &failureSet_, &buffer_).Success());
+
+    std::vector<UC::Detail::Shard> shards;
+    for (size_t i = 0; i < 6; ++i) {
+        shards.push_back({TypesHelper::MakeBlockIdRandomly(), i, {}});
+    }
+
+    std::vector<size_t> loadedIndices;
+    EXPECT_CALL(backend_, Load)
+        .Times(2)
+        .WillRepeatedly(testing::Invoke([&](UC::Detail::TaskDesc desc) {
+            loadedIndices.push_back(desc.front().index);
+            return UC::Expected<UC::Detail::TaskHandle>(NextBackendHandle());
+        }));
+    EXPECT_CALL(backend_, Check)
+        .WillRepeatedly(testing::Invoke(
+            [](UC::Detail::TaskHandle) -> UC::Expected<bool> { return true; }));
+    EXPECT_CALL(backend_, Wait).WillRepeatedly(testing::Return(UC::Status::OK()));
+
+    loadQ.PrefetchShards(shards.data(), shards.size(), true);
+
+    EXPECT_TRUE(AwaitTrue([this] { return buffer_.MarkedReady() == 2; }));
+    EXPECT_EQ(loadedIndices, (std::vector<size_t>{1, 5}));
+    for (const auto& call : buffer_.GetCalls()) {
+        EXPECT_FALSE(call.allowReserved);
+        EXPECT_EQ(call.preferredRank, 1U);
+    }
 }
 
 }  // namespace

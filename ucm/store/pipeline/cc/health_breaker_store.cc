@@ -141,6 +141,12 @@ void HealthBreakerStore::Prefetch(const Detail::BlockId* blocks, size_t num)
     if (Enabled()) { store_->Prefetch(blocks, num); }
 }
 
+void HealthBreakerStore::PrefetchShards(const Detail::Shard* shards, size_t num,
+                                        bool distributeBackendLoad)
+{
+    if (Enabled()) { store_->PrefetchShards(shards, num, distributeBackendLoad); }
+}
+
 Status HealthBreakerStore::CheckHealth()
 {
     if (!healthCheck_) { return Status::InvalidParam("health breaker store is not set up"); }

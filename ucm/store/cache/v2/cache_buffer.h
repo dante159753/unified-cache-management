@@ -231,6 +231,24 @@ public:
         }
     }
 
+    std::optional<Handle> TryGet(const Detail::BlockId& blockId, size_t offset,
+                                 bool allowReserved = false, size_t preferredRank = kInvalid)
+    {
+        if (myRank_ == kInvalid) { return std::nullopt; }
+        assert(myRank_ < rankCount_);
+        assert(preferredRank == kInvalid || preferredRank < rankCount_);
+        assert(reservedSlots_ < slotsPerRank_);
+        auto usable = slotsPerRank_ - (allowReserved ? 0 : reservedSlots_);
+        if (usable == 0) { return std::nullopt; }
+        auto attempts = usable > std::numeric_limits<size_t>::max() / 2
+                            ? std::numeric_limits<size_t>::max()
+                            : 2 * usable;
+        bool owner = false;
+        auto slot = TryAcquireSlot(blockId, offset, allowReserved, attempts, owner, preferredRank);
+        if (slot == kInvalid) { return std::nullopt; }
+        return Handle{this, slot, owner};
+    }
+
     void Prealloc(const Detail::BlockId& blockId, size_t offset, bool allowReserved = false,
                   size_t preferredRank = kInvalid)
     {

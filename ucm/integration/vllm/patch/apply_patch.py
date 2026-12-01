@@ -297,6 +297,13 @@ def apply_all_patches() -> None:
             logger.info("UCM patching vllm for load-failure recovery...")
             import ucm.integration.vllm.patch.load_failure_patch
 
+        from vllm.platforms import current_platform
+
+        if current_platform.is_cuda_alike():
+            import ucm.integration.vllm.patch.gpu_worker_memory_reservation_patch
+        else:
+            import ucm.integration.vllm.patch.npu_worker_memory_reservation_patch
+
         if (int(major), int(minor)) >= (0, 23):
             logger.info("UCM patching vllm Model Runner V2 preemption order...")
             import ucm.integration.vllm.patch.v0230.vllm.v2_preemption_order_patch

@@ -410,6 +410,109 @@ def _dram_pipeline_builder(
     start_drampool_resource_reporter(config)
 
 
+def _scatter_stage_configs(
+    config: Dict[str, object],
+) -> tuple[Dict[str, object], Dict[str, object]]:
+    cache_config = copy.deepcopy(config)
+    scatter_config = copy.deepcopy(config)
+    if config.get("device_id", -1) >= 0:
+        cache_config.pop("tensor_size", None)
+        cache_config["tensor_size_list"] = [int(config["shard_size"])]
+        cache_config["cache_io_aggregation"] = False
+        cache_config["cache_sdma_direct"] = False
+        cache_config["use_gdr"] = False
+        cache_config.pop("gpu_kv_buffer_addrs", None)
+        cache_config.pop("gpu_kv_buffer_sizes", None)
+    return cache_config, scatter_config
+
+
+def _stack_scatter_stage(
+    store_dir: Path,
+    scatter_config: Dict[str, object],
+    pipeline: ucmpipelinestore.PipelineStore,
+) -> None:
+    if scatter_config.get("device_id", -1) < 0:
+        return
+    _preload_metrics(store_dir)
+    _preload_library(store_dir / "scatter/libucm_compact_copy_kernels.so")
+    pipeline.Stack(
+        "Scatter",
+        str(store_dir / "scatter/libscatterstore.so"),
+        scatter_config,
+    )
+
+
+def _scatter_cache_posix_pipeline_builder(
+    config: Dict[str, object], pipeline: ucmpipelinestore.PipelineStore
+) -> None:
+    store_dir = Path(__file__).resolve().parent.parent
+    posix_config = copy.deepcopy(config)
+    if config.get("device_id", -1) >= 0:
+        posix_config |= {"tensor_size": config["shard_size"]}
+    cache_config, scatter_config = _scatter_stage_configs(config)
+    _preload_metrics(store_dir)
+    pipeline.Stack("Posix", str(store_dir / "posix/libposixstore.so"), posix_config)
+    pipeline.Stack("Cache", str(store_dir / "cache/libcachestore.so"), cache_config)
+    _stack_scatter_stage(store_dir, scatter_config, pipeline)
+
+
+def _scatter_cache_fake_pipeline_builder(
+    config: Dict[str, object], pipeline: ucmpipelinestore.PipelineStore
+) -> None:
+    store_dir = Path(__file__).resolve().parent.parent
+    fake_config = copy.deepcopy(config)
+    fake_config["share_buffer_enable"] = True
+    cache_config, scatter_config = _scatter_stage_configs(config)
+    pipeline.Stack("Fake", str(store_dir / "fake/libfakestore.so"), fake_config)
+    _preload_metrics(store_dir)
+    pipeline.Stack("Cache", str(store_dir / "cache/libcachestore.so"), cache_config)
+    _stack_scatter_stage(store_dir, scatter_config, pipeline)
+
+
+def _scatter_cache_empty_pipeline_builder(
+    config: Dict[str, object], pipeline: ucmpipelinestore.PipelineStore
+) -> None:
+    store_dir = Path(__file__).resolve().parent.parent
+    cache_config, scatter_config = _scatter_stage_configs(config)
+    pipeline.Stack("Empty", str(store_dir / "empty/libemptystore.so"), config)
+    _preload_metrics(store_dir)
+    pipeline.Stack("Cache", str(store_dir / "cache/libcachestore.so"), cache_config)
+    _stack_scatter_stage(store_dir, scatter_config, pipeline)
+
+
+def _scatter_cache_pipeline_builder(
+    config: Dict[str, object], pipeline: ucmpipelinestore.PipelineStore
+) -> None:
+    store_dir = Path(__file__).resolve().parent.parent
+    cache_config, scatter_config = _scatter_stage_configs(config)
+    _preload_metrics(store_dir)
+    pipeline.Stack("Cache", str(store_dir / "cache/libcachestore.so"), cache_config)
+    _stack_scatter_stage(store_dir, scatter_config, pipeline)
+
+
+def _scatter_posix_pipeline_builder(
+    config: Dict[str, object], pipeline: ucmpipelinestore.PipelineStore
+) -> None:
+    store_dir = Path(__file__).resolve().parent.parent
+    posix_config = copy.deepcopy(config)
+    if config.get("device_id", -1) >= 0:
+        posix_config |= {"tensor_size": config["shard_size"]}
+    _, scatter_config = _scatter_stage_configs(config)
+    _preload_metrics(store_dir)
+    pipeline.Stack("Posix", str(store_dir / "posix/libposixstore.so"), posix_config)
+    _stack_scatter_stage(store_dir, scatter_config, pipeline)
+
+
+def _scatter_fake_pipeline_builder(
+    config: Dict[str, object], pipeline: ucmpipelinestore.PipelineStore
+) -> None:
+    store_dir = Path(__file__).resolve().parent.parent
+    fake_config, scatter_config = _scatter_stage_configs(config)
+    fake_config["share_buffer_enable"] = True
+    pipeline.Stack("Fake", str(store_dir / "fake/libfakestore.so"), fake_config)
+    _stack_scatter_stage(store_dir, scatter_config, pipeline)
+
+
 UcmPipelineStoreBuilder.register("Cache|Ds3fs", _cache_ds3fs_pipeline_builder)
 UcmPipelineStoreBuilder.register("Cache|Empty", _cache_empty_pipeline_builder)
 UcmPipelineStoreBuilder.register("Cache", _cache_pipeline_builder)
@@ -428,3 +531,15 @@ UcmPipelineStoreBuilder.register("Delegator", _delegator_pipeline_builder)
 UcmPipelineStoreBuilder.register("YuanRong", _yuanrong_pipeline_builder)
 UcmPipelineStoreBuilder.register("YuanRong|Posix", _yuanrong_posix_pipeline_builder)
 UcmPipelineStoreBuilder.register("Dram", _dram_pipeline_builder)
+UcmPipelineStoreBuilder.register(
+    "Scatter|Cache|Posix", _scatter_cache_posix_pipeline_builder
+)
+UcmPipelineStoreBuilder.register(
+    "Scatter|Cache|Fake", _scatter_cache_fake_pipeline_builder
+)
+UcmPipelineStoreBuilder.register(
+    "Scatter|Cache|Empty", _scatter_cache_empty_pipeline_builder
+)
+UcmPipelineStoreBuilder.register("Scatter|Cache", _scatter_cache_pipeline_builder)
+UcmPipelineStoreBuilder.register("Scatter|Posix", _scatter_posix_pipeline_builder)
+UcmPipelineStoreBuilder.register("Scatter|Fake", _scatter_fake_pipeline_builder)

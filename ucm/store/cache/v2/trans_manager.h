@@ -49,6 +49,11 @@ public:
         if (s.Failure()) [[unlikely]] { return s; }
         return dumpQ_.Setup(config, &failureSet_, buffer);
     }
+    void PrefetchShards(const Detail::Shard* shards, size_t num,
+                        bool distributeBackendLoad = false)
+    {
+        loadQ_.PrefetchShards(shards, num, distributeBackendLoad);
+    }
 
 protected:
     Status FailureStatus(const TaskPtr& task) const override { return task->FailureStatus(); }

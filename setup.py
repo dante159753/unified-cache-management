@@ -210,6 +210,9 @@ class CMakeBuild(build_ext):
 
         if ASCEND_ROOT:
             cmake_args += [f"-DASCEND_ROOT={ASCEND_ROOT}"]
+        soc_version = os.getenv("SOC_VERSION")
+        if soc_version:
+            cmake_args += [f"-DSOC_VERSION={soc_version}"]
 
         build_cpu_arch = os.getenv("UCM_BUILD_CPU_ARCH")
         if is_ascend() and build_cpu_arch:

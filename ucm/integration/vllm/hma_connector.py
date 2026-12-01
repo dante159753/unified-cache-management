@@ -38,6 +38,7 @@ from ucm.logger import init_logger
 from ucm.shared.metrics import ucmmetrics
 from ucm.sparse.utils import round_up
 from ucm.store.factory_v1 import UcmConnectorFactoryV1
+from ucm.store.scatter.memory_plan import DEFAULT_FA_LOAD_SLOTS, DEFAULT_WA_LOAD_SLOTS
 from ucm.store.ucmstore_v1 import Task, UcmKVStoreBaseV1
 
 if TYPE_CHECKING:
@@ -1648,10 +1649,46 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             config.setdefault("cache_io_aggregation", True)
         else:
             config["cache_io_aggregation"] = False
+        scatter_enabled = "Scatter" in str(config.get("store_pipeline", "")).split("|")
+        if scatter_enabled:
+            suffix = label.lower()
+            base_load_slots = config.get("scatter_load_slots")
+            for setting in (
+                "scatter_window_blocks",
+                "scatter_load_slots",
+                "scatter_dump_slots",
+                "scatter_aiv_cores",
+                "scatter_dump_aiv_cores",
+            ):
+                stage_key = f"{setting}_{suffix}"
+                if stage_key in config:
+                    config[setting] = int(config[stage_key])
+            default_slots = (
+                DEFAULT_FA_LOAD_SLOTS if suffix == "fa" else DEFAULT_WA_LOAD_SLOTS
+            )
+            config.setdefault("scatter_load_slots", default_slots)
+            fa_default = (
+                DEFAULT_FA_LOAD_SLOTS
+                if base_load_slots is None
+                else int(base_load_slots)
+            )
+            wa_default = (
+                DEFAULT_WA_LOAD_SLOTS
+                if base_load_slots is None
+                else int(base_load_slots)
+            )
+            fa_slots = int(config.get("scatter_load_slots_fa", fa_default))
+            wa_slots = int(config.get("scatter_load_slots_wa", wa_default))
+            config["scatter_runtime_slot_streams"] = max(fa_slots, wa_slots)
         if self._role == KVConnectorRole.WORKER:
             if tensor_size_list is None:
                 raise RuntimeError(f"Worker FAWA {label} store needs tensor sizes.")
             config["device_id"] = self.device_id
+            if scatter_enabled:
+                dp_rank = self._vllm_config.parallel_config.data_parallel_rank
+                config["scatter_runtime_key"] = (
+                    f"{self.unique_id}:dp{dp_rank}:device{self.device_id}:fawa"
+                )
             if self.is_v41_layout:
                 # CacheStore prefers a scalar tensor_size over tensor_size_list.
                 # Packed V4.1 pages need their per-segment sizes preserved.

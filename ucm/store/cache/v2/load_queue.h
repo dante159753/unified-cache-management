@@ -25,10 +25,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstring>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <thread>
@@ -79,6 +81,10 @@ class LoadQ {
         bool firstShard{false};
         double enqueueTp{0};
     };
+    struct PrefetchShard {
+        Handle bufferHandle;
+        Detail::TaskHandle backendTaskHandle{0};
+    };
 
     alignas(64) std::atomic_bool stopDispatch_{false};
     alignas(64) std::atomic_bool stopTransfer_{false};
@@ -101,6 +107,11 @@ class LoadQ {
     std::thread dispatcher_{};
     std::thread transfer_{};
     std::vector<ShardTask> holder_{};
+    std::mutex prefetchMutex_{};
+    std::condition_variable prefetchCv_{};
+    std::vector<PrefetchShard> prefetchPending_{};
+    bool prefetchStop_{false};
+    std::thread prefetcher_{};
 
 public:
     LoadQ() = default;
@@ -127,6 +138,7 @@ public:
         waiting_.Setup(config.waitingQueueDepth);
         running_.Setup(config.runningQueueDepth);
         dispatcher_ = std::thread{&LoadQ::DispatchStage, this};
+        prefetcher_ = std::thread{&LoadQ::PrefetchStage, this};
         std::promise<Status> started;
         auto fut = started.get_future();
         transfer_ = std::thread{&LoadQ::TransferStage, this, std::ref(started)};
@@ -147,8 +159,60 @@ public:
         failureSet_->Insert(task->id);
         waiter->Done();
     }
+    void PrefetchShards(const Detail::Shard* shards, size_t num,
+                        bool distributeBackendLoad = false)
+    {
+        if (backend_ == nullptr || shards == nullptr || num == 0 || deviceId_ < 0) { return; }
+        const bool partitioned = distributeBackendLoad && localRankSize_ > 1;
+        const size_t mySlice =
+            partitioned ? (static_cast<size_t>(deviceId_) % localRankSize_) : 0;
+        std::vector<PrefetchShard> submitted;
+        for (size_t i = 0; i < num; ++i) {
+            if (partitioned && (i % localRankSize_) != mySlice) { continue; }
+            const size_t preferredRank = partitioned ? mySlice : kInvalid;
+            auto handleOpt =
+                buffer_->TryGet(shards[i].owner, shards[i].index, false, preferredRank);
+            if (!handleOpt.has_value()) { continue; }
+            auto handle = std::move(*handleOpt);
+            if (!handle.Owner() || handle.GetState() == SlotState::Ready) { continue; }
+            if (!handle.HostAccessible()) {
+                handle.MarkFailed();
+                continue;
+            }
+            Detail::TaskDesc backendTask;
+            backendTask.brief = "Backend2CachePrefetch";
+            backendTask.push_back(
+                Detail::Shard{shards[i].owner, shards[i].index, {handle.Data()}});
+            auto res = backend_->Load(std::move(backendTask));
+            if (!res) [[unlikely]] {
+                UC_ERROR("Failed({}) to submit cache shard prefetch.", res.Error());
+                handle.MarkFailed();
+                continue;
+            }
+            submitted.push_back({std::move(handle), res.Value()});
+        }
+        if (submitted.empty()) { return; }
+        {
+            std::lock_guard<std::mutex> lock{prefetchMutex_};
+            if (prefetchStop_) {
+                for (auto& shard : submitted) {
+                    (void)backend_->Wait(shard.backendTaskHandle);
+                    shard.bufferHandle.MarkFailed();
+                }
+                return;
+            }
+            for (auto& shard : submitted) { prefetchPending_.push_back(std::move(shard)); }
+        }
+        prefetchCv_.notify_one();
+    }
     void Close()
     {
+        {
+            std::lock_guard<std::mutex> lock{prefetchMutex_};
+            prefetchStop_ = true;
+        }
+        prefetchCv_.notify_one();
+        if (prefetcher_.joinable()) { prefetcher_.join(); }
         if (stopDispatch_.exchange(true)) { return; }
         if (dispatcher_.joinable()) { dispatcher_.join(); }
         DrainWaiting();
@@ -158,6 +222,47 @@ public:
     }
 
 private:
+    void PrefetchStage()
+    {
+        auto nameStatus = CpuAffinity::SetCurrentThreadName("ucm_load_pf");
+        if (nameStatus.Failure()) {
+            UC_WARN("Failed({}) to set load prefetch thread name.", nameStatus);
+        }
+        BindCpuAffinity();
+        std::vector<PrefetchShard> inflight;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lock{prefetchMutex_};
+                if (inflight.empty()) {
+                    prefetchCv_.wait(lock, [this] {
+                        return prefetchStop_ || !prefetchPending_.empty();
+                    });
+                    if (prefetchPending_.empty()) { return; }
+                }
+                for (auto& shard : prefetchPending_) { inflight.push_back(std::move(shard)); }
+                prefetchPending_.clear();
+            }
+            std::vector<PrefetchShard> remaining;
+            for (auto& shard : inflight) {
+                auto done = backend_->Check(shard.backendTaskHandle);
+                if (done && !done.Value()) {
+                    remaining.push_back(std::move(shard));
+                    continue;
+                }
+                auto s = done ? backend_->Wait(shard.backendTaskHandle) : done.Error();
+                if (s.Success()) {
+                    shard.bufferHandle.MarkReady();
+                } else {
+                    UC_ERROR("Failed({}) to prefetch shard by backend task({}).", s,
+                             shard.backendTaskHandle);
+                    shard.bufferHandle.MarkFailed();
+                }
+            }
+            const auto progressed = remaining.size() < inflight.size();
+            inflight = std::move(remaining);
+            if (!progressed) { std::this_thread::yield(); }
+        }
+    }
     void DispatchStage()
     {
         auto nameStatus = CpuAffinity::SetCurrentThreadName("ucm_load_disp");
