@@ -20,7 +20,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-from typing import Any, Callable
+from typing import Any
 
 from ucm.logger import init_logger
 from ucm.store.pipeline.errors import StoreNotFoundError, StoreUnhealthyError
@@ -159,6 +159,7 @@ class RankConsistencyManager:
         ptrs: Any,
         *,
         distribute_backend_load: bool = False,
+        event_handle: int = 0,
     ) -> Any:
         """Retain request block IDs and classify immediate NotFound errors."""
         request_context = (
@@ -172,6 +173,8 @@ class RankConsistencyManager:
         load_options: dict[str, Any] = {}
         if getattr(store, "supports_distributed_backend_load", False):
             load_options["distribute_backend_load"] = distribute_backend_load
+        if event_handle:
+            load_options["prerequisite_handle"] = event_handle
         try:
             task = store.load_data(
                 block_ids,
@@ -186,17 +189,14 @@ class RankConsistencyManager:
         self._load_task_contexts[id(task)] = (store, request_context)
         return task
 
-    def wait_load(self, task: Any, *, wait: Callable[[], Any] | None = None) -> None:
-        """Consume a Store wait (or its background result) on the worker thread."""
+    def wait_load(self, task: Any) -> None:
+        """Wait for the Store task and consume its load context."""
         task_key = id(task)
         if task_key not in self._load_task_contexts:
             raise RuntimeError("Load task was not submitted through submit_load().")
         store, request_context = self._load_task_contexts.pop(task_key)
         try:
-            if wait is None:
-                store.wait(task)
-            else:
-                wait()
+            store.wait(task)
         except Exception as error:
             if self.enabled and isinstance(error, StoreNotFoundError):
                 self._mark_load_context_missing(request_context)

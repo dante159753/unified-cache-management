@@ -1,7 +1,7 @@
 import copy
 import math
 import os
-from concurrent.futures import Future, ThreadPoolExecutor
+import time
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
 from typing import TYPE_CHECKING, Optional, Sequence, Tuple
@@ -15,6 +15,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.request import RequestStatus
 
 try:
     from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
@@ -36,7 +37,6 @@ from ucm.integration.vllm.ucm_connector import (
     KVConnectorTransferResults,
     UCMDirectConnector,
     UCMLiteConnector,
-    _check_shm_capacity,
     _get_store_gc_block_size,
     _scheduler_read_block_size,
     _use_ucm_connector_cpu_affinity,
@@ -45,7 +45,6 @@ from ucm.integration.vllm.ucm_connector import (
 from ucm.logger import init_logger
 from ucm.shared.metrics import ucmmetrics
 from ucm.sparse.utils import round_up
-from ucm.store.cache.capabilities import cache_core_version, uses_partitioned_cache
 from ucm.store.factory_v1 import UcmConnectorFactoryV1
 from ucm.store.ucmstore_v1 import Task, UcmKVStoreBaseV1
 
@@ -60,6 +59,23 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _get_compress_ratios(config) -> tuple[int, ...]:
+    """Read legacy ratios or derive them from the upstream DeepSeek V4 config."""
+    ratios = getattr(config, "compress_ratios", None)
+    if ratios is not None:
+        return tuple(int(ratio) for ratio in ratios)
+
+    rates = getattr(config, "compress_rates", None)
+    layer_types = getattr(config, "layer_types", None)
+    if rates is None or not layer_types:
+        return ()
+    num_mtp_layers = getattr(config, "num_nextn_predict_layers", 0) or 0
+    return (
+        tuple(int(rates.get(layer_type, 0)) for layer_type in layer_types)
+        + (0,) * num_mtp_layers
+    )
+
+
 def _ascend_fawa_hash_suffix(
     vllm_config, kv_cache_config, group_metas, whole_page_sizes
 ) -> str:
@@ -71,7 +87,7 @@ def _ascend_fawa_hash_suffix(
     Package versions and upstream source text are deliberately excluded.
     """
     cache = vllm_config.cache_config
-    ratios = tuple(vllm_config.model_config.hf_config.compress_ratios)
+    ratios = _get_compress_ratios(vllm_config.model_config.hf_config)
     groups = []
     for group_id, meta in sorted(group_metas.items()):
         if not meta.tail_tokens:
@@ -147,7 +163,7 @@ def _build_v41_hash_meta(
 ) -> str:
     """Extend the common KV namespace with the resolved V4.1 transfer layout."""
     hf_config = getattr(vllm_config.model_config, "hf_config", None)
-    compress_ratios = getattr(hf_config, "compress_ratios", None)
+    compress_ratios = _get_compress_ratios(hf_config)
     cache_config = getattr(vllm_config, "cache_config", None)
     if cache_config is None:
         raise ValueError("DeepSeek V4.1 cache namespace needs cache_config.")
@@ -668,10 +684,18 @@ def _ascend_v41_whole_page_sizes(kv_cache_config) -> dict[str, int]:
         nested = getattr(spec, "kv_cache_specs", None)
         specs = list(nested.values()) if nested else [spec]
         if not all(getattr(s, "prefix_cacheable", True) for s in specs):
-            if not all(type(s).__name__ == "CircularBufferSpec" for s in specs):
+            if not all(
+                any(cls.__name__ == "CircularBufferSpec" for cls in type(s).__mro__)
+                or (
+                    getattr(s, "sliding_window", None) is not None
+                    and not getattr(s, "prefix_cacheable", True)
+                    and getattr(s, "prefix_replay_tokens", 0) > 0
+                )
+                for s in specs
+            ):
                 raise ValueError(
-                    "Ascend V4.1 UCM requires persisted SWA windows; "
-                    "bounded replay and other transient groups are not supported."
+                    "Ascend V4.1 UCM supports only compressor-ring and SWA "
+                    "bounded-replay transient groups."
                 )
             continue
         if not getattr(group, "enable_kv_transfer", True):
@@ -699,7 +723,8 @@ def _ascend_v41_whole_page_sizes(kv_cache_config) -> dict[str, int]:
                     raise ValueError("Ascend V4.1 FA page needs one long KV owner.")
                 owner = owners[0]
                 indexer = owner.removesuffix(".long_kv_cache") + ".indexer.k_cache"
-                if members != {owner, indexer}:
+                folded = indexer + "_folded"
+                if members not in ({owner, indexer}, {owner, indexer, folded}):
                     raise ValueError("Unsupported Ascend V4.1 FA page contents.")
             sizes[owner] = tensor.block_stride
             remaining.difference_update(members)
@@ -770,19 +795,19 @@ class UCMFAWAConnectorMetadata(KVConnectorMetadata):
     """Connector metadata carrying FAWA dispatch plans for this step."""
 
     request_meta: dict[str, FAWARequestDispatchMeta] = field(default_factory=dict)
+    # Preempted requests whose old dump notification can be retired.
     preempted_req_ids: set[str] = field(default_factory=set)
 
 
 @dataclass
 class FAWALoadTask:
-    """One FA/WA Store transfer and its optional background wait."""
+    """One FA/WA Store transfer."""
 
     request_id: str
     label: str
-    store: UcmKVStoreBaseV1
     task: Task
     key_count: int
-    wait_future: Optional[Future] = None
+    submitted_at: float
 
 
 @dataclass
@@ -793,6 +818,7 @@ class FAWAPendingLoad:
     tasks: list[FAWALoadTask] = field(default_factory=list)
     failed: bool = False
     successful_bytes: int = 0
+    event_handle: int = 0
 
 
 @dataclass
@@ -881,10 +907,6 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
     # different file layout, so they never read files written by this class.
     KV_LAYOUT_HASH_TAG = ""
 
-    @classmethod
-    def _supports_request_async_load(cls) -> bool:
-        return cls is UCMFAWAConnector
-
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -906,8 +928,6 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self.file_size = {}
         self._pending_fawa_loads: dict[str, FAWAPendingLoad] = {}
         self._failed_fawa_loads: set[str] = set()
-        self._load_wait_executor: Optional[ThreadPoolExecutor] = None
-        self._load_wait_workers = 2 * vllm_config.scheduler_config.max_num_seqs
 
         # The maximum token block size across all groups, used for aligning the number of computed tokens in the scheduler.
         self.max_token_block_size = 0
@@ -919,6 +939,50 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         self.requests_meta: dict[str, FAWARequestMeta] = {}
         self.tp_dump_tasks: dict[tuple, list[FAWADumpTask]] = {}
         self.wa_dump_block_wise = self.launch_config.get("wa_dump_block_wise", True)
+
+        # PCP expands the dump-ownership domain: with PCP>1 and DCP=1 every
+        # PCP peer holds a full KV replica after the step's PCP gather, so
+        # exactly one of the TP*PCP workers must dump each block (same idea
+        # as the TP-only dedup, spanning the PCP axis too). DCP>1 shards the
+        # KV cache, so the PCP axis must not be merged there.
+        self.pcp_world_size = 1
+        self.pcp_rank = 0
+        if (
+            role == KVConnectorRole.WORKER
+            and getattr(
+                self._vllm_config.parallel_config,
+                "prefill_context_parallel_size",
+                1,
+            )
+            > 1
+        ):
+            try:
+                from vllm.distributed import get_dcp_group, get_pcp_group
+
+                if get_dcp_group().world_size == 1:
+                    self.pcp_world_size = get_pcp_group().world_size
+                    self.pcp_rank = get_pcp_group().rank_in_group
+                else:
+                    logger.warning(
+                        "FAWA dump dedup keeps the TP-only domain because "
+                        "DCP>1 shards the KV cache across ranks."
+                    )
+            except (ImportError, AssertionError):
+                logger.warning(
+                    "FAWA dump dedup keeps the TP-only domain because the "
+                    "PCP process group is unavailable."
+                )
+        self.dump_owner_size = self.tp_size * self.pcp_world_size
+        self.dump_owner_rank = (
+            self.tp_rank % self.tp_size
+        ) + self.tp_size * self.pcp_rank
+        logger.info(
+            "FAWA dump ownership: tp_rank=%s, pcp_rank=%s, " "dump_owner_rank=%s/%s",
+            self.tp_rank,
+            self.pcp_rank,
+            self.dump_owner_rank,
+            self.dump_owner_size,
+        )
 
         # If the number of external hit blocks is small, it's possible that the load overhead is larger than the compute of a few blocks.
         # In that case, we can skip loading and directly compute the missed blocks, which can be faster.
@@ -987,6 +1051,18 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
 
     def get_block_size(self) -> int:
         return self.hash_block_size
+
+    def _get_mla_dump_slice(self, dump_block_start: int = 0) -> slice:
+        """Select this worker's MLA records across the TP*PCP replica domain.
+
+        The base implementation selects by absolute block position modulo
+        tp_size only. With PCP>1 (DCP=1) both PCP peers share a tp_rank, so
+        both would dump the same keys into the shared store concurrently.
+        The ownership domain here is TP*PCP; with PCP=1 this is identical
+        to the upstream TP-only slice.
+        """
+        first_index = (self.dump_owner_rank - dump_block_start) % self.dump_owner_size
+        return slice(first_index, None, self.dump_owner_size)
 
     @staticmethod
     def ascend_compression_ratio(spec) -> int:
@@ -1165,13 +1241,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             or getattr(hf_config, "index_source_layer_ids", None)
         )
         self.fa_group_ids, self.window_group_ids = [], []
-        layer_compress_ratios = getattr(
-            self._vllm_config.model_config.hf_config,
-            "compress_ratios",
-            None,
-        )
-        if layer_compress_ratios is None:
-            raise ValueError("current only support DSV4")
+        layer_compress_ratios = _get_compress_ratios(hf_config)
+        if not layer_compress_ratios:
+            raise ValueError("FAWA requires DeepSeek V4 KV cache compression ratios.")
         compressed_ratios = {int(ratio) for ratio in layer_compress_ratios}
         self.is_v41_layout |= compressed_ratios.issubset({0, 1, 2}) and bool(
             compressed_ratios & {1, 2}
@@ -1182,11 +1254,14 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 getattr(parallel, name, 1) != 1
                 for name in (
                     "pipeline_parallel_size",
-                    "prefill_context_parallel_size",
                     "decode_context_parallel_size",
                 )
             ):
-                raise ValueError("Ascend V4.1 UCM currently requires PP=PCP=DCP=1.")
+                # PCP>1 is allowed here: after the step's PCP gather every PCP
+                # peer holds a full KV replica and FAWA dump ownership already
+                # spans TP*PCP (see dump_owner_size), so each block is stored
+                # once. DCP shards the KV cache, so DCP>1 stays rejected.
+                raise ValueError("Ascend V4.1 UCM currently requires PP=DCP=1.")
             self.whole_page_sizes = _ascend_v41_whole_page_sizes(self._kv_cache_config)
             # Ascend already expresses block_size in original tokens. Use a
             # complete logical page, even when the engine hashes finer chunks.
@@ -1200,8 +1275,27 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     "Ascend V4.1 needs one positive logical FA block size."
                 )
             self.hash_block_size = self.ascend_base_block_size = block_sizes.pop()
-            if self.prefix_replay_tokens:
-                raise ValueError("Ascend V4.1 UCM does not support bounded replay.")
+            for group_id, group in enumerate(groups):
+                replay_tokens = max(
+                    getattr(spec, "prefix_replay_tokens", 0)
+                    for spec in [group.kv_cache_spec, *self._specs_for_group(group)]
+                )
+                if not replay_tokens:
+                    continue
+                if group_id not in self.transient_group_ids:
+                    raise ValueError(
+                        "Ascend V4.1 replay groups must not be prefix-cacheable."
+                    )
+                self.prefix_replay_tokens = max(
+                    self.prefix_replay_tokens, replay_tokens
+                )
+                replay_block = group.kv_cache_spec.block_size
+                if replay_block <= 0 or self.hash_block_size % replay_block:
+                    raise ValueError(
+                        "Ascend V4.1 bounded replay needs UCM hits aligned to "
+                        f"the replayed SWA block: hash_block_size="
+                        f"{self.hash_block_size}, swa_block_size={replay_block}."
+                    )
         else:
             self.whole_page_sizes = (
                 _v41_whole_page_sizes(self._kv_cache_config)
@@ -1332,6 +1426,16 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     "DeepSeek V4.1 hash block size must be divisible by the "
                     "KV compression group size: "
                     f"hash_block_size={self.hash_block_size}, "
+                    f"compression_group_size={self.resume_token_alignment}."
+                )
+            if (
+                self.is_ascend_v41_layout
+                and self.prefix_replay_tokens % self.resume_token_alignment
+            ):
+                raise ValueError(
+                    "DeepSeek V4.1 bounded replay window must be divisible by "
+                    "the KV compression group size: "
+                    f"prefix_replay_tokens={self.prefix_replay_tokens}, "
                     f"compression_group_size={self.resume_token_alignment}."
                 )
         # Ascend V4 and V4.1 use runtime page payloads, including FP8 and
@@ -1539,7 +1643,6 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         config = copy.deepcopy(self.connector_configs[0]["ucm_connector_config"])
         config.setdefault("store_pipeline", "Cache|Empty")
         config["tensor_layout"] = "hma"
-        # This selects shared MLA keys versus rank-specific GQA keys in Cache2.
         config.setdefault("share_buffer_enable", self.is_mla)
         if isinstance(config.get("storage_backends"), str):
             config["storage_backends"] = [
@@ -1556,33 +1659,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         return name, module_path, config
 
     def _set_default_shm_buffer_capacity(self, config: dict[str, object]) -> None:
-        if uses_partitioned_cache() or cache_core_version() == 1:
-            configure_cache_capacity(
-                config, self._vllm_config.parallel_config, stores_per_dp=2
-            )
-            if not uses_partitioned_cache() and config.get(
-                "share_buffer_enable", False
-            ):
-                _check_shm_capacity(int(config["cache_buffer_capacity_gb"]) * 2)
-            return
-        if not bool(config.get("share_buffer_enable", False)):
-            return
-
-        # HMA creates two shared-buffer stores, FA and WA, so split the
-        # shared-buffer capacity evenly between them, whether user-set or the
-        # 128GB direct-connector default.
-        if config.get("cache_buffer_capacity_gb") is None:
-            config["cache_buffer_capacity_gb"] = 128
-        capacity = int(config["cache_buffer_capacity_gb"])
-        config["cache_buffer_capacity_gb"] = max(capacity // 2, 1)
-        logger.info(
-            f"Set FAWA cache_buffer_capacity_gb to "
-            f"{config['cache_buffer_capacity_gb']}GB by splitting the "
-            f"{capacity}GB shared-buffer capacity across FA/WA stores."
+        configure_cache_capacity(
+            config, self._vllm_config.parallel_config, stores_per_dp=2
         )
-        # The shared buffer is allocated via shm_open in /dev/shm; fail early
-        # (before store creation) if the tmpfs cannot hold the FA+WA total.
-        _check_shm_capacity(capacity)
 
     @staticmethod
     def _namespace_storage_backends(
@@ -1620,10 +1699,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         """
 
         name, module_path, config = self._base_store_config(store_suffix)
-        if uses_partitioned_cache():
-            config["local_rank_size"] = self._get_world_size()
-            self._configure_numa_placement(config)
-        if label == "WA" and (uses_partitioned_cache() or cache_core_version() == 1):
+        config["local_rank_size"] = self._get_world_size()
+        self._configure_numa_placement(config)
+        if label == "WA":
             # WA loads one boundary snapshot per request.
             config.setdefault("cache_load_exclusive_buffer_number", 512)
         self._set_default_shm_buffer_capacity(config)
@@ -1666,9 +1744,6 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             # Count load/save metrics with the same per-record size as GC.
             self.file_size[label] = gc_size
             self._publish_block_size(gc_size, store_suffix=store_suffix)
-            # MLA stores aggregate TP shards under one logical rank group.
-            if not uses_partitioned_cache():
-                config["local_rank_size"] = self.tp_size if self.is_mla else 1
             if cpu_affinity_cores:
                 config["cpu_affinity_cores"] = list(cpu_affinity_cores)
         else:
@@ -1875,6 +1950,16 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         # allocation's one-shot async dispatch must not suppress this attempt.
         self._pending_async_load_dispatches.pop(request.request_id, None)
         self._async_load_req_ids.discard(request.request_id)
+        if request.request_id in self.requests_meta:
+            self.requests_meta.pop(request.request_id)
+        if request.status == RequestStatus.PREEMPTED:
+            # Remember the preemption edge: older vLLM re-admits the request
+            # through scheduled_cached_reqs, newer releases through
+            # scheduled_new_reqs and no longer flag it on CachedRequestData.
+            resumed_req_ids = getattr(self, "_resumed_req_ids", None)
+            if resumed_req_ids is None:
+                resumed_req_ids = self._resumed_req_ids = set()
+            resumed_req_ids.add(request.request_id)
         wa_hbm_hit_block_num = num_computed_tokens // self.hash_block_size
         wa_computed_tokens = wa_hbm_hit_block_num * self.hash_block_size
 
@@ -1970,9 +2055,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             f"load blocks: {total_hit_block_num - wa_hbm_hit_block_num}, "
             f"dump blocks: {len(canonical_hashes) - total_hit_block_num}, "
         )
-        return external_hit_tokens, (
-            self.use_request_async_load and external_hit_tokens > 0
-        )
+        return external_hit_tokens, not self.use_layerwise and external_hit_tokens > 0
 
     def update_state_after_alloc(
         self,
@@ -1980,10 +2063,21 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         blocks: "KVCacheBlocks",
         num_external_tokens: int,
     ) -> None:
-        if not self.use_request_async_load or num_external_tokens <= 0:
-            return
         req_meta = self.requests_meta.get(request.request_id)
         if not isinstance(req_meta, FAWARequestMeta):
+            return
+        if num_external_tokens <= 0:
+            # Drop a rejected lookup and keep the prefix of a promoted load.
+            if (
+                request.request_id not in self._async_load_req_ids
+                and req_meta.total_hit_block_num > req_meta.hbm_hit_block_num
+            ):
+                req_meta.total_hit_block_num = req_meta.hbm_hit_block_num
+                req_meta.token_processed = (
+                    req_meta.hbm_hit_block_num * self.hash_block_size
+                )
+            return
+        if self.use_layerwise:
             return
         block_ids = tuple(list(group) for group in blocks.get_block_ids())
         if len(block_ids) != len(self.group_metas):
@@ -2157,10 +2251,28 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> UCMFAWAConnectorMetadata:
+        # A request cancelled after a forced preemption can already be waiting
+        # for its dump completion. Let get_finished report it after the drain.
+        preempted_req_ids = set(scheduler_output.preempted_req_ids or ()).difference(
+            scheduler_output.finished_req_ids
+        )
+        # Workers drain the old dumps before this step starts. Register this
+        # step's new dump plans only after retiring the preempted ones.
+        self._async_dump_req_ids.difference_update(preempted_req_ids)
+        # vLLM reports a preemption only in the step that frees the blocks.
+        # Newer releases no longer flag the resumed request on CachedRequestData.
+        resumed_req_ids = getattr(self, "_resumed_req_ids", None)
+        if resumed_req_ids is None:
+            resumed_req_ids = self._resumed_req_ids = set()
+        resumed_req_ids.update(preempted_req_ids)
         requests_dispatch_meta: dict[str, FAWARequestDispatchMeta] = {}
         # New requests may need both external-prefix load and new-block dump.
         for request in scheduler_output.scheduled_new_reqs:
             request_id, vllm_block_ids = request.req_id, request.block_ids
+            # A resumed request is re-admitted here; its complete block table is
+            # already handled by need_load=True. Retire the record so the next
+            # decode step is not mistaken for another resume.
+            resumed_req_ids.discard(request_id)
             req_meta = self.requests_meta.get(request_id)
             if req_meta:
                 # New-request metadata contains the complete block table, including
@@ -2179,7 +2291,21 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 )
 
         scheduled_cached_reqs = scheduler_output.scheduled_cached_reqs
+        # 0.34+ carries no resume field: a resumed request is re-admitted
+        # through scheduled_new_reqs and handled above. Honour the field when
+        # the scheduler still provides it, otherwise fall back to the
+        # preemption record kept by this connector.
+        resume_flags = getattr(scheduled_cached_reqs, "resumed_from_preemption", None)
         for i, request_id in enumerate(scheduled_cached_reqs.req_ids):
+            if resume_flags is not None:
+                resumed_from_preemption = resume_flags[i]
+            elif hasattr(scheduled_cached_reqs, "resumed_req_ids"):
+                resumed_from_preemption = (
+                    request_id in scheduled_cached_reqs.resumed_req_ids
+                )
+            else:
+                resumed_from_preemption = request_id in resumed_req_ids
+            resumed_req_ids.discard(request_id)
             req_meta = self.requests_meta.get(request_id)
             if req_meta:
                 new_block_ids = scheduled_cached_reqs.new_block_ids[i]
@@ -2187,14 +2313,6 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     new_block_ids = tuple([] for _ in self.group_metas)
                 else:
                     new_block_ids = tuple(new_block_ids)
-                if hasattr(scheduled_cached_reqs, "resumed_from_preemption"):
-                    resumed_from_preemption = (
-                        scheduled_cached_reqs.resumed_from_preemption[i]
-                    )
-                else:
-                    resumed_from_preemption = (
-                        request_id in scheduled_cached_reqs.resumed_req_ids
-                    )
                 if resumed_from_preemption:
                     req_meta.vllm_block_ids = tuple([] for _ in self.group_metas)
                 requests_dispatch_meta[request_id] = self._generate_dispatch_meta(
@@ -2214,11 +2332,16 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             self.requests_meta.pop(request_id, None)
             self._pending_async_load_dispatches.pop(request_id, None)
             self._async_load_req_ids.discard(request_id)
+            resumed_req_ids.discard(request_id)
 
         requests_dispatch_meta.update(self._pending_async_load_dispatches)
         self._pending_async_load_dispatches = {}
 
-        preempted_req_ids = set(scheduler_output.preempted_req_ids or ())
+        self._async_dump_req_ids.update(
+            request_id
+            for request_id, dispatch in requests_dispatch_meta.items()
+            if dispatch.dump_keys
+        )
         return UCMFAWAConnectorMetadata(requests_dispatch_meta, preempted_req_ids)
 
     def _submit_load_task(
@@ -2229,6 +2352,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         keys: list[bytes],
         ptrs: np.ndarray,
         shard_index: int = 0,
+        event_handle: int = 0,
     ) -> FAWALoadTask:
         """Submit one store load and retain block ids for failure reporting."""
 
@@ -2240,13 +2364,14 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             shard_indices,
             ptrs,
             distribute_backend_load=self.is_mla,
+            event_handle=event_handle,
         )
         return FAWALoadTask(
             request_id=request_id,
             label=label,
-            store=store,
             task=task,
             key_count=len(keys),
+            submitted_at=time.monotonic(),
         )
 
     def _transfer_bytes_per_key(self, label: str) -> int:
@@ -2412,17 +2537,25 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         }
         return all_group_vllm_block_ids
 
+    def _needs_async_load_event(self, metadata: KVConnectorMetadata) -> bool:
+        return isinstance(metadata, UCMFAWAConnectorMetadata) and any(
+            request.load_async and bool(request.load_keys)
+            for request in metadata.request_meta.values()
+        )
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         metadata = self._get_connector_metadata()
         if not isinstance(metadata, UCMFAWAConnectorMetadata):
             raise RuntimeError(f"Unexpected FAWA metadata type: {type(metadata)}")
 
-        if self.is_v41_layout and any(
-            request.load_keys for request in metadata.request_meta.values()
+        # Sync loads share a prerequisite released below. Async requests
+        # retain the event from metadata binding until their tasks drain.
+        load_event_handle = 0
+        if any(
+            request.load_keys and (not request.load_async or not self.enable_event_sync)
+            for request in metadata.request_meta.values()
         ):
-            # Finish pending KV page writes before the store starts its H2D copies.
-            self.device.synchronize()
-            logger.info_once("V4.1 compute stream synchronized before external KV load")
+            load_event_handle = self._get_event_handle()
 
         tasks: list[FAWALoadTask] = []
         for request_id, request in metadata.request_meta.items():
@@ -2442,6 +2575,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 if self.window_group_ids and self.wa_store is None:
                     raise RuntimeError("WA store is not initialized.")
 
+                submit_handle = load_event_handle
+                if request.load_async and self.enable_event_sync:
+                    pending.event_handle = self._acquire_async_load_event()
+                    submit_handle = pending.event_handle
+
                 # FA groups are loaded for every external-hit canonical block.
                 fa_ptrs = self._extract_fa_ptr(
                     request.load_keys,
@@ -2455,6 +2593,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     self.fa_store,
                     request.load_keys,
                     fa_ptrs,
+                    event_handle=submit_handle,
                 )
                 tasks.append(fa_task)
                 pending.tasks.append(fa_task)
@@ -2475,6 +2614,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     self.wa_store,
                     window_keys,
                     window_ptrs,
+                    event_handle=submit_handle,
                 )
                 tasks.append(wa_task)
                 pending.tasks.append(wa_task)
@@ -2496,25 +2636,14 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                         self._finished_async_load_req_ids.add(request_id)
                         self._failed_fawa_loads.add(request_id)
                         self._connector_worker_meta.mark_failed(request_id)
+                        # No submitted task ever referenced the event.
+                        if pending.event_handle:
+                            self._release_async_load_event(pending.event_handle)
+                            pending.event_handle = 0
                 else:
                     # Keep the historical sync behavior: invalidate both the
                     # load and dump blocks through the request metadata.
                     self._handle_load_err(request_id)
-
-        # Store.check() alone cannot trigger native timeout/cancel/drain. Start
-        # real waits off the model thread and poll their completion instead.
-        # Rank-consistency bookkeeping stays on the model thread below.
-        for pending in self._pending_fawa_loads.values():
-            for load_task in pending.tasks:
-                if load_task.wait_future is None:
-                    if self._load_wait_executor is None:
-                        self._load_wait_executor = ThreadPoolExecutor(
-                            max_workers=self._load_wait_workers,
-                            thread_name_prefix="ucm-fawa-load",
-                        )
-                    load_task.wait_future = self._load_wait_executor.submit(
-                        load_task.store.wait, load_task.task
-                    )
 
         sync_tasks = [
             task
@@ -2525,19 +2654,24 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         ]
         self._wait_all_load_task(sync_tasks)
 
-    def _poll_pending_fawa_loads(self) -> set[str]:
+        if load_event_handle:
+            self.device.destroy_event_handle(load_event_handle)
+
+    def _poll_pending_fawa_loads(self, *, wait_all: bool = False) -> set[str]:
         finished = set(self._finished_async_load_req_ids)
         self._finished_async_load_req_ids.clear()
         for request_id, pending in list(self._pending_fawa_loads.items()):
             remaining = []
             for load_task in pending.tasks:
-                # A waiter that could not be started has not drained its I/O.
-                future = load_task.wait_future
-                if future is None or not future.done():
-                    remaining.append(load_task)
-                    continue
                 try:
-                    self._rank_consistency.wait_load(load_task.task, wait=future.result)
+                    if not self._poll_load_task(
+                        load_task.task,
+                        load_task.submitted_at,
+                        request_id,
+                        wait_all=wait_all,
+                    ):
+                        remaining.append(load_task)
+                        continue
                     pending.successful_bytes += (
                         load_task.key_count * self.file_size[load_task.label]
                     )
@@ -2555,6 +2689,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             pending.tasks = remaining
             if not remaining:
                 self._pending_fawa_loads.pop(request_id, None)
+                # Drained: the lazy WaitEvents have run; release the event.
+                if pending.event_handle:
+                    self._release_async_load_event(pending.event_handle)
+                    pending.event_handle = 0
                 finished.add(request_id)
                 if pending.failed:
                     self._failed_fawa_loads.add(request_id)
@@ -2610,16 +2748,22 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
 
     def _collect_dump_plan(self, metadata: UCMFAWAConnectorMetadata) -> FAWADumpPlan:
         """Collect the FA and WA rows this rank dumps for the current step."""
-        dump_plan = FAWADumpPlan()
+        dump_plans = {
+            request_id: request
+            for request_id, request in metadata.request_meta.items()
+            if request.dump_keys
+        }
+        # Completion is aggregated across workers, including ranks that own
+        # no keys for a given request.
+        self._async_dump_req_ids.update(dump_plans)
+        dump_plan = FAWADumpPlan(request_ids=tuple(dump_plans))
         fa_rows, wa_rows = dump_plan.fa_rows, dump_plan.wa_rows
-        if self.tp_size > 1:
+        if self.dump_owner_size > 1:
             # Split FA rows by canonical block index. Block-wise WA follows the same
-            # TP key slice; chunk-wise WA assigns one final boundary per request.
+            # owner key slice (TP*PCP dedup domain); chunk-wise WA assigns one final
+            # boundary per request.
             wa_dump_ring_idx = 0
-            for request_id, request in metadata.request_meta.items():
-                if not request.dump_keys:
-                    continue
-                dump_plan.request_ids += (request_id,)
+            for request_id, request in dump_plans.items():
                 key_slice = self._get_mla_dump_slice(request.dump_hash_start)
                 tp_dump_keys = request.dump_keys[key_slice]
                 if tp_dump_keys:
@@ -2674,7 +2818,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                                 wa_dump_vllm_block_ids,
                             )
                         )
-                elif wa_dump_ring_idx % self.tp_size == self.tp_rank:
+                elif wa_dump_ring_idx % self.dump_owner_size == self.dump_owner_rank:
                     request_wa_dump_keys = request.dump_keys[-1:]
                     wa_rows.block_ids_by_request[request_id] = set(request_wa_dump_keys)
                     wa_rows.keys.extend(request_wa_dump_keys)
@@ -2686,10 +2830,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     )
                 wa_dump_ring_idx += 1
         else:
-            for request_id, request in metadata.request_meta.items():
-                if not request.dump_keys:
-                    continue
-                dump_plan.request_ids += (request_id,)
+            for request_id, request in dump_plans.items():
                 fa_rows.block_ids_by_request[request_id] = set(request.dump_keys)
                 fa_rows.keys.extend(request.dump_keys)
                 fa_rows.ptr_rows.append(
@@ -2738,7 +2879,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         A failed submit is logged and returns 0; a missed dump only costs a
         later cache miss.
         """
-        event_handle = self._get_dump_event_handle()
+        event_handle = self._get_event_handle()
         try:
             dump_task = self._submit_dump_task(
                 label,
@@ -2829,13 +2970,23 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         for request_ids in finished_chunk_req_ids:
             self.tp_dump_tasks.pop(request_ids, None)
 
-    def handle_preemptions(self, kv_connector_metadata: UCMFAWAConnectorMetadata):
+    def handle_preemptions(
+        self, kv_connector_metadata: UCMFAWAConnectorMetadata | set[str]
+    ) -> None:
         # Worker side method
         # This hook runs before the next load/forward can overwrite cache data.
         # Drain all previous-step dumps, not only explicitly preempted requests:
         # a running request's sliding-window blocks may also be recycled by the
         # next allocate_slots() call.
         self._drain_best_effort_dump_tasks()
+        preempted_req_ids = (
+            kv_connector_metadata
+            if isinstance(kv_connector_metadata, set)
+            else kv_connector_metadata.preempted_req_ids
+        )
+        if preempted_req_ids:
+            self._rank_consistency.finish_dump(preempted_req_ids)
+            self._async_dump_req_ids.difference_update(preempted_req_ids)
 
     def get_finished(
         self,
@@ -2858,11 +3009,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 "version lacks KVConnectorTransferResults.failed_recving: "
                 f"{sorted(self._failed_fawa_loads)}"
             )
-        self._drain_best_effort_dump_tasks(finished_req_ids)
-        self._rank_consistency.finish_dump(finished_req_ids)
-        finished_sending = set(finished_req_ids)
-        finished_sending.difference_update(pending_async_loads)
-        finished_sending.difference_update(finished_recving)
+        finished_dumps = finished_req_ids & self._async_dump_req_ids
+        self._drain_best_effort_dump_tasks(finished_dumps)
+        self._rank_consistency.finish_dump(finished_dumps)
+        self._async_dump_req_ids.difference_update(finished_dumps)
+        finished_sending = finished_dumps - pending_async_loads - finished_recving
         return finished_sending or None, finished_recving or None
 
     def get_transfer_results(self, finished_req_ids: set[str]):
@@ -2876,19 +3027,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         )
 
     def shutdown(self) -> None:
-        if self._load_wait_executor is not None:
-            # Do not cancel queued waits: each submitted Store task needs its
-            # timeout/cancel/drain path to run before HBM can be reclaimed.
-            self._load_wait_executor.shutdown(wait=True)
-            self._load_wait_executor = None
-
-    def request_finished_all_groups(
-        self,
-        request: "Request",
-        block_ids: tuple[list[int], ...],
-    ) -> tuple[bool, dict[str, object] | None]:
-        # Scheduler side method
-        return True, None
+        if self._pending_fawa_loads:
+            self._poll_pending_fawa_loads(wait_all=True)
+        self._release_bound_async_load_event()
 
 
 class UCMFAWALayerWiseConnector(UCMFAWAConnector):
@@ -2947,6 +3088,7 @@ class UCMFAWALayerWiseConnector(UCMFAWAConnector):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, role, kv_cache_config)
+        self.use_layerwise = True
         self.tuple_slot_by_layer: dict[str, int] = {}
         self.shard_plans: dict[str, LayerTupleShardPlan] = {}
         self.shard_bytes: dict[str, int] = {}
@@ -2958,6 +3100,7 @@ class UCMFAWALayerWiseConnector(UCMFAWAConnector):
         self.load_prefetch_depth = max(
             1, int(self.launch_config.get("load_prefetch_depth", 1))
         )
+        self._step_load_event_handle = 0
         self._reset_step_state()
         logger.info(
             f"Init UCM FAWA layerwise connector. "
@@ -2965,6 +3108,10 @@ class UCMFAWALayerWiseConnector(UCMFAWAConnector):
         )
 
     def _reset_step_state(self) -> None:
+        load_event_handle = getattr(self, "_step_load_event_handle", 0)
+        if load_event_handle:
+            self.device.destroy_event_handle(load_event_handle)
+        self._step_load_event_handle = 0
         self._load_requests: dict[str, FAWARequestDispatchMeta] = {}
         self._load_row_ptrs_by_request: dict[str, dict[str, np.ndarray]] = {}
         self._step_load_tuple_slots: frozenset[int] = frozenset()
@@ -3148,6 +3295,9 @@ class UCMFAWALayerWiseConnector(UCMFAWAConnector):
                 # V4.1 pages are shared by several KV groups. Finish pending KV
                 # page writes before the store starts its H2D copies.
                 self.device.synchronize()
+            else:
+                # Fence H2D copies against pending compute-stream block zeroing.
+                self._step_load_event_handle = self._get_event_handle()
             self._step_load_tuple_slots = frozenset(self.shard_keys_by_tuple_slot)
             self._tuple_slots_to_load = sorted(self._step_load_tuple_slots)
             self._fill_load_pipeline()
@@ -3202,6 +3352,7 @@ class UCMFAWALayerWiseConnector(UCMFAWAConnector):
                             ),
                             plan.gather_shard_ptrs(row_ptrs[label], shard_index),
                             shard_index=shard_index,
+                            event_handle=self._step_load_event_handle,
                         )
                     except Exception as e:
                         logger.error(
@@ -3372,6 +3523,12 @@ class UCMFAWALayerWiseConnector(UCMFAWAConnector):
             ucmmetrics.update_stats({"save_bytes_total": self._step_save_bytes})
         self._reset_step_state()
 
+    def shutdown(self) -> None:
+        while self._in_flight_loads:
+            self._finish_loading_tuple()
+        self._reset_step_state()
+        super().shutdown()
+
 
 class UCMFAWALiteConnector(UCMLiteConnector):
     """UCM Lite connector for DS V4 (FAWA) models.
@@ -3404,8 +3561,8 @@ class UCMFAWALiteConnector(UCMLiteConnector):
         the calculator's deriveDSv4Params hbm formula.
         """
         hf = vllm_config.model_config.hf_text_config
-        ratios = getattr(hf, "compress_ratios", None)
-        if ratios is None:
+        ratios = _get_compress_ratios(hf)
+        if not ratios:
             return 0, 0, 0
         decoder = ratios[:-1] if ratios and ratios[-1] == 0 else ratios
         num_c4a = sum(1 for r in decoder if r == 4)

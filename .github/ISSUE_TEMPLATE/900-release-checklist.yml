@@ -1,100 +1,100 @@
 name: Release Checklist
-description: Generate a release checklist issue when prepare a new release.(Used for release team)
-title: "[Release]: Release checklist for v"
-
+description: Plan and manage a release through structured requirements and a checklist.
+title: '[Release] UCM v'
+labels: [release]
 body:
-- type: textarea
-  attributes:
-    description: >
-      Brief info for the new release.
-    label: Release Checklist
-    value: >
-      **Release Version**: 
+  - type: textarea
+    id: release_information
+    attributes:
+      label: Release Information
+      description: >-
+        Fill in the release version and other release information. Every Issue assigned to the version Milestone is in scope.
+        Close those Issues, the Release Checklist, and the Bug Archive before publishing the release.
+        The bot closes the Milestone after successful delivery.
+        For a preview, comment with /release_init --dry-run or /update --dry-run.
+        The bot acknowledges the comment and writes the result at the bottom of this Checklist and in Actions.
+      value: |
+        <!-- ucm-release-navigation:start -->
+        Version links will appear after initialization.
+        <!-- ucm-release-navigation:end -->
 
-      **Release Branch**: 
+        version:
+        branch: develop
+        release_manager:
+        test_lead:
+        release_date: TBD
+    validations:
+      required: true
+  - type: textarea
+    id: requirements
+    attributes:
+      label: Pending Requirements
+      description: >-
+        Add one bullet per requirement. Use a title to create an Issue or an Issue reference to reuse one.
+        Optional fields are assignee, description, and prs. Successfully applied requirements are cleared.
+      value: |
+        <!-- ucm-requirement-template
+        Copy the example outside this comment. Only the title or Issue reference is required.
+        Use two spaces for fields and four for continuation lines.
+        Separate same-repository PR numbers or URLs with commas.
+        To reuse an existing Issue, `- #789` alone is enough. The assignee and prs fields are optional.
 
-      **Release Date**: 
+        - Requirement title
+          assignee: @username
+          description: Describe the requirement.
+            Add more details if needed.
+          prs: #123, #456
 
-      **Release Manager**: 
-- type: textarea
-  attributes:
-    description: >
-      Release notes.
-    label: Prepare Release Note
-    value: >
-      - [ ] Create a new issue for release feedback
-
-      - [ ] Write the release note PR.
-
-        - [ ] Update the feedback issue link in docs/source/faqs.md
-
-        - [ ] Add release note to docs/source/user_guide/release_notes.md
-
-        - [ ] Update version info in docs/source/community/versioning_policy.md
-
-        - [ ] Update contributor info in docs/source/community/contributors.md
-
-        - [ ] Update package version in docs/conf.py
-- type: textarea
-  attributes:
-    description: >
-      Make sure the code is merged.
-    label: PR need Merge
-    value: >
-      - [ ] PR link1
-
-      - [ ] PR link2
-
-      - [ ] ...
-- type: textarea
-  attributes:
-    description: >
-      Make sure the new Feature/Function is tested
-    label: Functional Test
-    value: >
-      - [ ] Feature1
-
-      - [ ] Bug1
-
-      - [ ] ...
-- type: textarea
-  attributes:
-    description: >
-      Make sure the doc is updated.
-    label: Doc Test
-    value: >
-      - [ ] Tutorial is updated.
-
-      - [ ] User Guide is updated.
-
-      - [ ] Developer Guide is updated.
-- type: textarea
-  attributes:
-    description: >
-      Make sure the artifacts is ready
-    label: Prepare Artifacts
-    value: >
-      - [ ] Docker image is ready.
-
-      - [ ] Wheel package is ready.
-- type: textarea
-  attributes:
-    description: >
-      Start to release.
-    label: Release Step
-    value: >
-      - [ ] Release note PR is merged.
-
-      - [ ] Post the release on GitHub release page.
-
-      - [ ] Generate official doc page on https://app.readthedocs.org/dashboard/
-
-      - [ ] Wait for the wheel package to be available on https://pypi.org/project/vllm-ascend
-
-      - [ ] Wait for the docker image to be available on https://quay.io/ascend/vllm-ascend
-
-      - [ ] Upload 310p wheel to Github release page
-
-      - [ ] Broadcast the release news (By message, blog , etc)
-
-      - [ ] Close this issue
+        - #789
+          assignee: @username
+          prs: #123, #456
+        -->
+    validations:
+      required: true
+  - type: textarea
+    id: release_notes
+    attributes:
+      label: Release Notes
+      description: Review and update this section.
+      value: |
+        - [ ] Summarize new features.
+        - [ ] Summarize bug fixes.
+        - [ ] Document compatibility changes.
+        - [ ] Document upgrade instructions.
+        - [ ] Document known issues.
+  - type: textarea
+    id: functional_tests
+    attributes:
+      label: Functional Tests
+      description: Review and update this section.
+      value: |
+        - [ ] Verify the requirements in this release.
+        - [ ] Verify the bug fixes targeted for this release.
+        - [ ] Record test results and evidence.
+        - [ ] Review unresolved bugs and release blockers.
+  - type: textarea
+    id: documentation_tests
+    attributes:
+      label: Documentation Tests
+      description: Review and update this section.
+      value: |
+        - [ ] Verify installation instructions.
+        - [ ] Verify configuration and usage examples.
+        - [ ] Update the user guide.
+        - [ ] Update the developer guide.
+  - type: textarea
+    id: artifacts
+    attributes:
+      label: Artifacts
+      description: Review and update this section.
+      value: |
+        - [ ] Build and verify the wheel package.
+        - [ ] Build and verify the container image.
+        - [ ] Confirm artifact versions match the release version.
+  - type: textarea
+    id: change_log
+    attributes:
+      label: Change Log
+      description: Review and update this section.
+      value: |
+        reason: Initial scope.

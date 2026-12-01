@@ -24,6 +24,9 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstring>
 #include <future>
 #include <memory>
 #include <numeric>
@@ -54,9 +57,11 @@ namespace UC::Cache2 {
  *    -> submit backend loads for cold owned slots -> push shard tasks in a
  *    rank-interleaved order -> prealloc follow-up shard slots.
  *  - transfer_: per shard, wait until the slot is ready (backend wait for
- *    owned slots, state polling for others) -> H2D scatter. Only the last
- *    shard of a task carries the waiter and performs the single stream
- *    synchronize covering all pending H2D copies of the task.
+ *    owned slots, state polling for others). HBM then does an H2D scatter;
+ *    only the last shard of that task carries the waiter and performs the
+ *    single stream synchronize covering all pending H2D copies. DDR skips the
+ *    device copy: Load memcpy's the whole shard, LoadOnToken splices the
+ *    selected tensor ranges into the caller buffer.
  */
 template <typename BufferT = Buffer, typename StreamT = CopyStream>
 class LoadQ {
@@ -66,14 +71,17 @@ class LoadQ {
     struct ShardTask {
         TaskPtr task;
         Detail::Shard* shard{nullptr};
+        size_t filterIndex{0};
         std::optional<Handle> bufferHandle;
         Detail::TaskHandle backendTaskHandle{0};
         WaiterPtr waiter;
         bool fromCache{false};
         bool firstShard{false};
+        double enqueueTp{0};
     };
 
-    alignas(64) std::atomic_bool stop_{false};
+    alignas(64) std::atomic_bool stopDispatch_{false};
+    alignas(64) std::atomic_bool stopTransfer_{false};
     TaskIdSet* failureSet_{nullptr};
     BufferT* buffer_{nullptr};
     StoreV1* backend_{nullptr};
@@ -84,6 +92,8 @@ class LoadQ {
     bool useGdr_{false};
     size_t localRankSize_{1};
     size_t nShardPerBlock_{0};
+    size_t shardSize_{0};
+    size_t timeoutMs_{0};
     std::vector<size_t> tensorSizes_{};
     std::vector<ssize_t> cpuAffinityCores_{};
     SpscRingQueue<TaskPair> waiting_{};
@@ -110,6 +120,8 @@ public:
         useGdr_ = config.useGdr;
         localRankSize_ = config.localRankSize;
         nShardPerBlock_ = config.blockSize / config.shardSize;
+        shardSize_ = config.shardSize;
+        timeoutMs_ = config.timeoutMs;
         tensorSizes_ = config.tensorSizes;
         cpuAffinityCores_ = config.cpuAffinityCores;
         waiting_.Setup(config.waitingQueueDepth);
@@ -123,7 +135,12 @@ public:
     void Submit(TaskPtr task, WaiterPtr waiter)
     {
         waiter->Up();
-        if (waiting_.TryPush({task, waiter})) { return; }
+        if (waiting_.TryPush({task, waiter})) {
+            Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_load_waiting_enqueue_total"), 1.0);
+            Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_load_waiting_bytes_total"),
+                                 static_cast<double>(shardSize_ * task->desc.size()));
+            return;
+        }
         UC_ERROR("Waiting queue full, submit load task({}) failed.", task->id);
         Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_load_queue_full_total"), 1.0);
         RecordFailedShards(task->desc.size());
@@ -132,9 +149,10 @@ public:
     }
     void Close()
     {
-        if (stop_.exchange(true)) { return; }
+        if (stopDispatch_.exchange(true)) { return; }
         if (dispatcher_.joinable()) { dispatcher_.join(); }
         DrainWaiting();
+        stopTransfer_.store(true, std::memory_order_release);
         if (transfer_.joinable()) { transfer_.join(); }
         DrainRunning();
     }
@@ -147,13 +165,14 @@ private:
             UC_WARN("Failed({}) to set load dispatch thread name.", nameStatus);
         }
         BindCpuAffinity();
-        waiting_.ConsumerLoop(stop_, &LoadQ::DispatchOneTask, this);
+        waiting_.ConsumerLoop(stopDispatch_, &LoadQ::DispatchOneTask, this);
     }
     void DispatchOneTask(TaskPair&& pair)
     {
         auto& [task, waiter] = pair;
         auto queueWaitMs = (NowTime::Now() - waiter->startTp) * 1e3;
         Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_load_queue_wait_duration_ms"), queueWaitMs);
+        Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_load_waiting_dequeue_total"), 1.0);
         if (failureSet_->Contains(task->id)) {
             waiter->Done();
             return;
@@ -164,6 +183,16 @@ private:
     {
         const auto startTp = NowTime::Now();
         const auto nShard = task->desc.size();
+        if (task->type == Task::Type::LOAD_ON_TOKEN) {
+            auto s = ValidateTokenFilter(task);
+            if (s.Failure()) [[unlikely]] {
+                UC_ERROR("LoadOnToken task({}) invalid filter: {}.", task->id, s);
+                RecordFailedShards(nShard);
+                task->Fail(s);
+                FailTask(task, waiter);
+                return;
+            }
+        }
         std::vector<size_t> indexes(nShard);
         if (task->desc.distributeBackendLoad) {
             indexes = RearrangeIndex(nShard, deviceId_, localRankSize_);
@@ -175,11 +204,24 @@ private:
         for (size_t i = 0; i < nShard; ++i) {
             const auto originalIndex = indexes[i];
             auto& shard = task->desc[originalIndex];
+            const auto remaining = RemainingTimeout(waiter);
             ShardTask shardTask;
-            auto handle =
+            auto handleRes =
                 task->desc.distributeBackendLoad
-                    ? buffer_->Get(shard.owner, shard.index, true, originalIndex % localRankSize_)
-                    : buffer_->Get(shard.owner, shard.index, true);
+                    ? buffer_->Get(shard.owner, shard.index, true, originalIndex % localRankSize_,
+                                   remaining)
+                    : buffer_->Get(shard.owner, shard.index, true, kInvalid, remaining);
+            if (!handleRes) [[unlikely]] {
+                UC_ERROR(
+                    "Failed({}) to acquire cache buffer slot for load task({}) shard({}, "
+                    "offset={}).",
+                    handleRes.Error(), task->id, originalIndex, shard.index);
+                RecordLoadSourceShards(i, waitShardCount);
+                RecordFailedShards(nShard - i);
+                AbortDispatchedTask(task, waiter, i, handleRes.Error());
+                return;
+            }
+            auto handle = std::move(handleRes).Value();
             shardTask.fromCache = handle.GetState() == SlotState::Ready;
             if (!shardTask.fromCache) { ++waitShardCount; }
             if (handle.Owner() && !shardTask.fromCache) {
@@ -188,8 +230,7 @@ private:
                     handle.MarkFailed();
                     RecordLoadSourceShards(i + 1, waitShardCount);
                     RecordFailedShards(nShard - i);
-                    task->Fail(res.Error());
-                    FailTask(task, waiter);
+                    AbortDispatchedTask(task, waiter, i, res.Error());
                     return;
                 }
                 shardTask.backendTaskHandle = res.Value();
@@ -197,10 +238,13 @@ private:
             }
             shardTask.task = task;
             shardTask.shard = &shard;
+            if (task->type == Task::Type::LOAD_ON_TOKEN) { shardTask.filterIndex = originalIndex; }
             shardTask.bufferHandle = std::move(handle);
             shardTask.waiter = (i + 1 < nShard) ? nullptr : waiter;
             shardTask.firstShard = i == 0;
+            shardTask.enqueueTp = NowTime::Now();
             running_.Push(std::move(shardTask));
+            Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_load_running_enqueue_total"), 1.0);
         }
         Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_load_backend_submit_duration_ms"),
                              (NowTime::Now() - startTp) * 1e3);
@@ -232,6 +276,7 @@ private:
     }
     void PreallocNextShards(const TaskPtr& task, const std::vector<size_t>& indexes)
     {
+        const auto startTp = NowTime::Now();
         for (const auto i : indexes) {
             auto& shard = task->desc[i];
             if (shard.index + 1 != nShardPerBlock_) {
@@ -242,6 +287,8 @@ private:
                 }
             }
         }
+        Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_load_prealloc_duration_ms"),
+                             (NowTime::Now() - startTp) * 1e3);
     }
     static std::vector<size_t> RearrangeIndex(size_t n, size_t iProc, size_t nProc)
     {
@@ -275,10 +322,56 @@ private:
         started.set_value(s);
         if (s.Failure()) [[unlikely]] { return; }
         BindCpuAffinity();
-        running_.ConsumerLoop(stop_, &LoadQ::TransferOneTask, this, stream);
+        running_.ConsumerLoop(stopTransfer_, &LoadQ::TransferOneTask, this, stream);
+        (void)stopTransfer_.load(std::memory_order_acquire);
+        ShardTask remaining;
+        while (running_.TryPop(remaining)) {
+            failureSet_->Insert(remaining.task->id);
+            TransferOneTask(stream, std::move(remaining));
+        }
+        ReleaseHolder(stream);
+    }
+    Status ValidateTokenFilter(const TaskPtr& task) const
+    {
+        const auto nShard = task->desc.size();
+        if (task->filter.size() != nShard) {
+            return Status::InvalidParam("filter size({}) != shards({})", task->filter.size(),
+                                        nShard);
+        }
+        for (size_t i = 0; i < nShard; ++i) {
+            const auto& tokenFilter = task->filter[i];
+            if (tokenFilter.ranges.size() != tensorSizes_.size()) {
+                return Status::InvalidParam("shard({}) tensor filter size({}) != tensorSizes({})",
+                                            task->desc[i].index, tokenFilter.ranges.size(),
+                                            tensorSizes_.size());
+            }
+            for (size_t t = 0; t < tokenFilter.ranges.size(); ++t) {
+                const auto tensorSize = tensorSizes_[t];
+                for (const auto& range : tokenFilter.ranges[t]) {
+                    if (range.length == 0) {
+                        return Status::InvalidParam("shard({}) tensor({}) has empty token range",
+                                                    task->desc[i].index, t);
+                    }
+                    if (range.offset >= tensorSize || range.length > tensorSize - range.offset) {
+                        return Status::InvalidParam(
+                            "shard({}) tensor({}) range({},{}) exceeds size({})",
+                            task->desc[i].index, t, range.offset, range.length, tensorSize);
+                    }
+                }
+            }
+        }
+        return Status::OK();
     }
     void TransferOneTask(StreamT& stream, ShardTask&& task)
     {
+        const auto runningQueueWaitMs = (NowTime::Now() - task.enqueueTp) * 1e3;
+        Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_shard_running_queue_wait_ms"),
+                             runningQueueWaitMs);
+        Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_load_running_dequeue_total"), 1.0);
+        if (task.task->desc.memoryType == Detail::TaskDesc::MemoryType::DDR) {
+            TransferDdr(std::move(task));
+            return;
+        }
         if (failureSet_->Contains(task.task->id)) {
             DiscardFailedShard(task);
             FinishShard(stream, std::move(task), Status::Error());
@@ -308,18 +401,76 @@ private:
         holder_.clear();
         FinishShard(stream, std::move(task), s);
     }
+    void TransferDdr(ShardTask&& task)
+    {
+        if (failureSet_->Contains(task.task->id)) {
+            DiscardFailedShard(task);
+            FinishDdrShard(std::move(task), Status::Error());
+            return;
+        }
+        auto s = WaitShardReady(task);
+        if (s.Success()) { s = CopyDdrShard(task); }
+        RecordShardResults({}, &task, s.Success());
+        FinishDdrShard(std::move(task), s);
+    }
+    Status CopyDdrShard(ShardTask& task)
+    {
+        if (!task.bufferHandle->HostAccessible()) {
+            UC_ERROR("DDR load task({}) shard is not host-accessible.", task.task->id);
+            return Status::Error("ddr load on host-inaccessible slot");
+        }
+        auto* src = task.bufferHandle->Data();
+        auto* dst = task.shard->addrs.empty() ? nullptr : task.shard->addrs.front();
+        if (src == nullptr || dst == nullptr || task.shard->addrs.size() != 1) [[unlikely]] {
+            UC_ERROR("DDR load shard({}) requires one host address.", task.shard->index);
+            return Status::InvalidParam();
+        }
+        if (task.task->type == Task::Type::LOAD_ON_TOKEN) {
+            return SpliceTokenRanges(src, static_cast<std::byte*>(dst), task);
+        }
+        std::memcpy(dst, src, shardSize_);
+        return Status::OK();
+    }
+    Status SpliceTokenRanges(void* src, std::byte* dst, const ShardTask& task) const
+    {
+        const auto& tokenFilter = task.task->filter[task.filterIndex];
+        auto* bytes = static_cast<const std::byte*>(src);
+        size_t tensorBase = 0;
+        for (size_t t = 0; t < tokenFilter.ranges.size(); ++t) {
+            for (const auto& range : tokenFilter.ranges[t]) {
+                std::memcpy(dst + range.dstOffset, bytes + tensorBase + range.offset, range.length);
+            }
+            tensorBase += tensorSizes_[t];
+        }
+        return Status::OK();
+    }
+    void FinishDdrShard(ShardTask&& task, const Status& s)
+    {
+        if (s.Failure()) [[unlikely]] {
+            task.task->Fail(s);
+            failureSet_->Insert(task.task->id);
+        }
+        if (task.waiter) { task.waiter->Done(); }
+    }
     void DiscardFailedShard(ShardTask& task)
     {
-        if (task.bufferHandle->GetState() != SlotState::Ready) { task.bufferHandle->MarkFailed(); }
-        RecordFailedShards(1);
+        size_t failedShards = holder_.size();
+        if (task.bufferHandle.has_value()) {
+            if (task.bufferHandle->GetState() != SlotState::Ready) {
+                task.bufferHandle->MarkFailed();
+            }
+            ++failedShards;
+        }
+        if (failedShards > 0) { RecordFailedShards(failedShards); }
     }
     Status WaitShardReady(ShardTask& task)
     {
         if (task.backendTaskHandle != 0) {
             const auto waitStartTp = NowTime::Now();
             auto s = backend_->Wait(task.backendTaskHandle);
-            Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_shard_backend_wait_ms"),
-                                 (NowTime::Now() - waitStartTp) * 1e3);
+            const auto backendWaitMs = (NowTime::Now() - waitStartTp) * 1e3;
+            Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_shard_backend_wait_ms"), backendWaitMs);
+            task.task->totalBackendWaitMs += backendWaitMs;
             if (s.Failure()) [[unlikely]] {
                 UC_ERROR("Failed({}) to wait backend({}) for load task({}).", s,
                          task.backendTaskHandle, task.task->id);
@@ -331,13 +482,21 @@ private:
             task.bufferHandle->MarkReady();
             return Status::OK();
         }
+        const auto readyWaitStartTp = NowTime::Now();
+        auto s = Status::OK();
         for (;;) {
             auto state = task.bufferHandle->GetState();
-            if (state == SlotState::Ready) { return Status::OK(); }
-            if (state == SlotState::Failed) { return Status::Error(); }
-            if (failureSet_->Contains(task.task->id)) { return Status::Error(); }
+            if (state == SlotState::Ready) { break; }
+            if (state == SlotState::Failed || failureSet_->Contains(task.task->id)) {
+                s = Status::Error();
+                break;
+            }
             std::this_thread::yield();
         }
+        const auto readyWaitMs = (NowTime::Now() - readyWaitStartTp) * 1e3;
+        Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_shard_ready_wait_ms"), readyWaitMs);
+        task.task->totalReadyWaitMs += readyWaitMs;
+        return s;
     }
     Status ScatterShard(StreamT& stream, ShardTask& task)
     {
@@ -351,8 +510,9 @@ private:
                 ? stream.HostToDeviceScatterAsync(hostSrc, task.shard->addrs.data(), tensorSizes_)
                 : stream.DeviceToDeviceScatterAsync(task.bufferHandle->DeviceData(),
                                                     task.shard->addrs.data(), tensorSizes_);
-        Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_h2d_submit_ms"),
-                             (NowTime::Now() - startTp) * 1e3);
+        const auto h2dSubmitMs = (NowTime::Now() - startTp) * 1e3;
+        Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_h2d_submit_ms"), h2dSubmitMs);
+        task.task->totalH2dSubmitMs += h2dSubmitMs;
         if (s.Failure()) [[unlikely]] {
             UC_ERROR("Failed({}) to copy shard for load task({}).", s, task.task->id);
             Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_h2d_errors_total"), 1.0);
@@ -413,6 +573,32 @@ private:
     {
         Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_load_failed_shards_total"),
                              static_cast<double>(count));
+    }
+    std::optional<std::chrono::milliseconds> RemainingTimeout(const WaiterPtr& waiter) const
+    {
+        if (timeoutMs_ == 0) { return std::nullopt; }
+        const auto elapsed = std::chrono::duration<double>(NowTime::Now() - waiter->startTp);
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed);
+        const auto budget = std::chrono::milliseconds(timeoutMs_);
+        if (elapsedMs >= budget) { return std::chrono::milliseconds{0}; }
+        return budget - elapsedMs;
+    }
+    void AbortDispatchedTask(const TaskPtr& task, const WaiterPtr& waiter, size_t dispatched,
+                             const Status& status)
+    {
+        task->Fail(status);
+        failureSet_->Insert(task->id);
+        if (dispatched == 0) {
+            waiter->Done();
+            return;
+        }
+        // Push a task with waiter to cleanup related resources in TransferOneTask
+        ShardTask abortTask;
+        abortTask.task = task;
+        abortTask.waiter = waiter;
+        abortTask.enqueueTp = NowTime::Now();
+        running_.Push(std::move(abortTask));
+        Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_load_running_enqueue_total"), 1.0);
     }
     void FailTask(const TaskPtr& task, const WaiterPtr& waiter)
     {

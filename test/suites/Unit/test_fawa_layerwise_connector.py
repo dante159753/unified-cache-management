@@ -6,6 +6,7 @@ need neither vLLM nor torch, in the same way as ``test_ucm_v41_compat.py``.
 
 import ast
 import importlib.util
+import time
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -103,6 +104,7 @@ def _load_layerwise_connector_class():
         "cached_property": cached_property,
         "Future": Future,
         "Optional": Optional,
+        "time": time,
         "np": np,
         "torch": NS(Tensor=object),
         "Task": object,
@@ -160,7 +162,20 @@ class RecordingStore:
 
 
 class FakeRankConsistency:
-    def submit_load(self, store, _block_ids_by_request, keys, shard_indices, ptrs, **_):
+    def __init__(self):
+        self.load_event_handles = []
+
+    def submit_load(
+        self,
+        store,
+        _block_ids_by_request,
+        keys,
+        shard_indices,
+        ptrs,
+        event_handle=0,
+        **_,
+    ):
+        self.load_event_handles.append(event_handle)
         return store.load_data(keys, shard_indices, ptrs)
 
     def check_load(self, task):
@@ -238,9 +253,11 @@ def layerwise_connector():
     connector.is_mla = False
     connector.is_v41_layout = False
     connector.tp_size, connector.tp_rank = 1, 0
+    connector.dump_owner_size, connector.dump_owner_rank = 1, 0
+    connector._async_dump_req_ids = set()
     connector.wa_dump_block_wise = True
     connector.tp_dump_tasks = {}
-    connector._get_dump_event_handle = lambda: 7
+    connector._get_event_handle = lambda: 7
     connector.device = NS(destroy_event_handle=Mock(), synchronize=Mock())
     connector._poll_completed_dump_tasks = Mock()
     connector._handle_load_err = Mock()
@@ -464,3 +481,17 @@ def test_a_tuple_is_dumped_once_all_its_layers_ran():
     assert connector.transfers[4][4] == [[20]]
     assert len(connector.tp_dump_tasks[("req",)]) == 5
     assert metrics_updates == [{"save_bytes_total": 5 * 4096}]
+
+
+def test_non_v41_fences_layerwise_loads_with_event_handle():
+    connector = layerwise_connector()
+    connector._connector_metadata = load_metadata([b"a"])
+
+    connector.start_load_kv(None)
+    connector.wait_for_layer_load("model.layers.0.self_attn.attn")
+    connector.wait_for_layer_load("model.layers.2.self_attn.attn")
+    connector.wait_for_save()
+
+    assert connector._rank_consistency.load_event_handles == [7, 7, 7, 7, 7]
+    connector.device.destroy_event_handle.assert_called_once_with(7)
+    connector.device.synchronize.assert_not_called()

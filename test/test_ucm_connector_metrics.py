@@ -7,7 +7,6 @@ import re
 import sys
 import threading
 from collections import defaultdict
-from concurrent.futures import Future
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -352,6 +351,7 @@ def _install_stubs():
     )
     _install_module(
         "vllm.distributed.parallel_state",
+        get_pp_group=lambda: SimpleNamespace(world_size=1, rank_in_group=0),
         get_world_group=lambda: SimpleNamespace(local_rank=0, rank=0),
     )
     _install_module(
@@ -566,11 +566,6 @@ def _metrics_config(consumers=None):
                 "documentation": "Cache load duration in ms.",
                 "buckets": [1, 5],
             },
-            {
-                "name": "interval_lookup_hit_rates",
-                "documentation": "Prefer vLLM external prefix cache metrics.",
-                "buckets": [0.1, 0.5, 1.0],
-            },
         ],
     }
 
@@ -627,7 +622,6 @@ def test_config_definitions_register_enable_list_and_metric_names():
         "test_health",
         "load_duration",
         "cache_load_duration_ms",
-        "interval_lookup_hit_rates",
     ]
     assert by_name["load_duration"].vllm_connector_name == "ucm:load_duration"
     assert by_name["load_duration"].vllm_connector_buckets == (50, 100)
@@ -636,14 +630,12 @@ def test_config_definitions_register_enable_list_and_metric_names():
         by_name["cache_load_duration_ms"].vllm_connector_name
         == "ucm:cache_load_duration_ms"
     )
-    assert by_name["interval_lookup_hit_rates"].vllm_connector_enabled is False
     assert by_name["test_health"].multiprocess_mode == ""
     assert fake_ucmmetrics.created == [
         ("load_bytes_total", "counter", ()),
         ("test_health", "gauge", ()),
         ("load_duration", "histogram", (50, 100)),
         ("cache_load_duration_ms", "histogram", (1, 5)),
-        ("interval_lookup_hit_rates", "histogram", (0.1, 0.5, 1.0)),
     ]
 
 
@@ -952,7 +944,6 @@ def test_dispatcher_fans_out_single_core_drain_to_independent_consumers():
         {"test_health": 0.5},
         {
             "load_duration": ([0, 1, 0], 75.0),
-            "interval_lookup_hit_rates": ([1, 0, 0, 0], 0.1),
         },
     )
     dispatcher = get_metrics_dispatcher(config)
@@ -965,7 +956,6 @@ def test_dispatcher_fans_out_single_core_drain_to_independent_consumers():
     assert multiproc_stats[0] == {"load_bytes_total": 4096.0}
     assert multiproc_stats[1] == {"test_health": 0.5}
     assert multiproc_stats[2]["load_duration"] == ([0, 1, 0], 75.0)
-    assert multiproc_stats[2]["interval_lookup_hit_rates"] == ([1, 0, 0, 0], 0.1)
     assert vllm_stats[0] == {"load_bytes_total": 4096.0}
     assert vllm_stats[1] == {"test_health": 0.5}
     assert vllm_stats[2] == {"load_duration": ([0, 1, 0], 75.0)}
@@ -1065,7 +1055,6 @@ def test_stats_from_ucm_snapshot_preserves_metric_types_and_worker_rank():
         gauge_stats={"test_health": 0.75},
         histogram_stats={
             "load_duration": ([1, 2, 0], 150.0),
-            "interval_lookup_hit_rates": ([1, 0, 0, 0], 0.1),
         },
         worker_rank=7,
         metric_definitions=definitions,
@@ -1079,7 +1068,6 @@ def test_stats_from_ucm_snapshot_preserves_metric_types_and_worker_rank():
         "sum": 150.0,
     }
     assert "not_configured" not in stats.data["counters_by_rank"]["7"]
-    assert "interval_lookup_hit_rates" not in stats.data["histograms_by_rank"]["7"]
 
 
 def test_stats_record_aggregate_clone_and_reset_preserve_worker_rank():
@@ -1670,9 +1658,10 @@ def test_direct_connector_poll_records_zero_completion_wait_duration():
     ]
 
 
-def test_request_async_alloc_dispatches_load_without_scheduled_forward():
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_request_async_alloc_dispatches_load_without_scheduled_forward(layerwise):
     connector = object.__new__(UCMDirectConnector)
-    connector.use_request_async_load = True
+    connector.use_layerwise = layerwise
     connector.block_size = 16
     connector.cp_world_size = 1
     connector.requests_meta = {
@@ -1701,6 +1690,11 @@ def test_request_async_alloc_dispatches_load_without_scheduled_forward():
         preempted_req_ids=None,
     )
     metadata = connector.build_connector_meta(scheduler_output)
+
+    if layerwise:
+        assert metadata.request_meta == {}
+        assert connector._async_load_req_ids == set()
+        return
 
     assert metadata.request_meta == {
         "req-async": RequestDispatchMeta(
@@ -1763,39 +1757,70 @@ def test_request_async_reschedule_does_not_dispatch_duplicate_load():
     assert dispatch.load_async is False
 
 
-def test_request_async_poll_reports_only_completed_loads():
-    class RankConsistency:
-        def __init__(self):
-            self.ready = False
-            self.waited = []
-
-        def check_load(self, task):
-            return self.ready
-
-        def wait_load(self, task):
-            self.waited.append(task)
+@pytest.mark.parametrize("early_event", [0, 17])
+def test_request_async_poll_reports_only_completed_loads(early_event):
+    task = object()
+    request_id = "req-async"
+    previous_metrics = len(fake_ucmmetrics.updated)
 
     connector = object.__new__(UCMDirectConnector)
-    connector._rank_consistency = RankConsistency()
-    connector._pending_load_tasks = {
-        "req-async": PendingLoadTask(object(), "req-async", [40, 41])
-    }
+    connector.block_data_size = 64
+    connector._skip_null_vllm_blocks = False
+    connector.tp_rank = 0
+    connector.is_mla = False
+    connector.cp_world_size = 1
+    connector._kv_cache_config = SimpleNamespace(needs_kv_cache_zeroing=True)
+    connector._async_load_timeout_s = 30
+    connector.enable_event_sync = True
+    connector._get_event_handle = Mock(return_value=17)
+    connector.device = SimpleNamespace(
+        get_event_handle=Mock(return_value=early_event), destroy_event_handle=Mock()
+    )
+    connector.kv_cache_layout = SimpleNamespace(
+        extract_block_addrs=Mock(return_value=Mock(shape=(2, 1)))
+    )
+    connector.store = object()
+    connector._rank_consistency = SimpleNamespace(
+        submit_load=Mock(return_value=task),
+        check_load=Mock(return_value=False),
+        wait_load=Mock(),
+    )
+    connector._pending_load_tasks = {}
+    connector._async_load_event_refs = {}
     connector._finished_async_load_req_ids = set()
+    metadata = ucm_connector_module.UCMConnectorMetadata(
+        {
+            request_id: RequestDispatchMeta(
+                load_block_ids=([b"u0", b"u1"], [40, 41]),
+                dump_block_ids=([], []),
+                load_async=True,
+            )
+        }
+    )
 
+    connector.bind_connector_metadata(metadata)
+    connector.device.get_event_handle.assert_called_once_with()
+    connector._get_event_handle.assert_not_called()
+    connector._rank_consistency.submit_load.assert_not_called()
+    connector.start_load_kv(None)
+    assert connector._get_event_handle.call_count == int(not early_event)
+    assert (
+        connector._rank_consistency.submit_load.call_args.kwargs["event_handle"] == 17
+    )
+    connector.clear_connector_metadata()
     assert connector._poll_pending_load_tasks() == set()
-    assert set(connector._pending_load_tasks) == {"req-async"}
+    connector._rank_consistency.wait_load.assert_not_called()
+    connector.device.destroy_event_handle.assert_not_called()
 
-    connector._rank_consistency.ready = True
-    assert connector._poll_pending_load_tasks() == {"req-async"}
+    connector._rank_consistency.check_load.return_value = True
+    assert connector._poll_pending_load_tasks() == {request_id}
     assert connector._pending_load_tasks == {}
-    assert len(connector._rank_consistency.waited) == 1
+    connector._rank_consistency.wait_load.assert_called_once_with(task)
+    connector.device.destroy_event_handle.assert_called_once_with(17)
+    assert fake_ucmmetrics.updated[previous_metrics:] == [{"load_bytes_total": 128}]
 
 
-def test_request_async_poll_failure_unblocks_and_invalidates_blocks():
-    class RankConsistency:
-        def check_load(self, task):
-            raise RuntimeError("load failed")
-
+def test_request_async_poll_timeout_unblocks_and_invalidates_blocks(monkeypatch):
     class WorkerMeta:
         def __init__(self):
             self.failed = set()
@@ -1804,15 +1829,24 @@ def test_request_async_poll_failure_unblocks_and_invalidates_blocks():
             self.failed.add(request_id)
 
     connector = object.__new__(UCMDirectConnector)
-    connector._rank_consistency = RankConsistency()
+    connector._async_load_timeout_s = 30
+    connector._rank_consistency = SimpleNamespace(
+        check_load=Mock(return_value=False),
+        wait_load=Mock(side_effect=TimeoutError("load timed out after draining")),
+    )
     connector._connector_worker_meta = WorkerMeta()
     connector._invalid_block_ids = set()
-    connector._pending_load_tasks = {
-        "req-async": PendingLoadTask(object(), "req-async", [40, 41])
-    }
+    now = 129.0
+    monkeypatch.setattr(ucm_connector_module.time, "monotonic", lambda: now)
+    pending = PendingLoadTask(object(), "req-async", [40, 41], submitted_at=100.0)
+    connector._pending_load_tasks = {"req-async": pending}
     connector._finished_async_load_req_ids = set()
 
+    assert connector._poll_pending_load_tasks() == set()
+    connector._rank_consistency.wait_load.assert_not_called()
+    now = 130.0
     assert connector._poll_pending_load_tasks() == {"req-async"}
+    connector._rank_consistency.wait_load.assert_called_once_with(pending.task)
     assert connector._pending_load_tasks == {}
     assert connector._connector_worker_meta.failed == {"req-async"}
     assert connector._invalid_block_ids == {40, 41}
@@ -2013,8 +2047,8 @@ def test_connector_dashboard_layout_and_metrics():
 
     layerwise_panels = panels[10:12]
     assert [panel["title"] for panel in layerwise_panels] == [
-        "Layerwise Per-Layer Load Duration",
         "Layerwise All-Layer Load Duration Sum",
+        "Layerwise All-Layer Load Wait Duration Sum",
     ]
     assert [panel["gridPos"] for panel in layerwise_panels] == [
         {"h": 8, "w": 12, "x": 0, "y": 40},
@@ -2023,17 +2057,24 @@ def test_connector_dashboard_layout_and_metrics():
     for panel, metric in zip(
         layerwise_panels,
         (
-            "layerwise_layer_load_duration_ms",
             "layerwise_batch_load_duration_sum_ms",
+            "layerwise_batch_load_wait_duration_sum_ms",
         ),
         strict=True,
     ):
-        assert len(panel["targets"]) == 3
+        assert len(panel["targets"]) == 4
+        assert [
+            target["legendFormat"].split(" ", maxsplit=1)[0]
+            for target in panel["targets"]
+        ] == ["avg", "p50", "p90", "p99"]
+        average_expr = panel["targets"][0]["expr"]
+        assert f"ucm:{metric}_sum" in average_expr
+        assert f"ucm:{metric}_count" in average_expr
         assert all(
-            f"ucm:{metric}_bucket" in target["expr"] for target in panel["targets"]
+            f"ucm:{metric}_bucket" in target["expr"] for target in panel["targets"][1:]
         )
         assert [
-            target["expr"].split(",", maxsplit=1)[0] for target in panel["targets"]
+            target["expr"].split(",", maxsplit=1)[0] for target in panel["targets"][1:]
         ] == [
             "histogram_quantile(0.5",
             "histogram_quantile(0.9",
@@ -2083,11 +2124,7 @@ def test_ucm_dashboards_reference_configured_vllm_connector_metrics():
     configured_names = set(
         re.findall(r'^\s*-\s+name:\s+"([^"]+)"', metrics_text, re.MULTILINE)
     )
-    expected_vllm_names = set()
-    for name in configured_names:
-        if name == "interval_lookup_hit_rates":
-            continue
-        expected_vllm_names.add(f"ucm:{name}")
+    expected_vllm_names = {f"ucm:{name}" for name in configured_names}
 
     for filename in GRAFANA_UCM_DASHBOARDS:
         dashboard_text = (REPO_ROOT / "examples" / "metrics" / filename).read_text(
@@ -2249,18 +2286,25 @@ def test_vllm_dashboard_shows_prefix_breakdown_without_summary_stats():
     }
     assert pie_targets["GPU/HBM Prefix Hit Tokens"] == (
         'sum(increase(ucm:gpu_hbm_hit_tokens_total{model_name="$model_name", '
+        'job=~"$job", instance="$instance", engine=~"$engine"}[$__range]))\n'
+        "or\n"
+        'sum(increase(vllm:prefix_cache_hits_total{model_name="$model_name", '
         'job=~"$job", instance="$instance", engine=~"$engine"}[$__range]))'
     )
     assert pie_targets["UCM Prefix Hit Tokens"] == (
         'sum(increase(ucm:ucm_hit_tokens_total{model_name="$model_name", '
         'job=~"$job", instance="$instance", engine=~"$engine"}[$__range]))'
     )
-    assert "ucm:total_prefix_query_tokens_total" in pie_targets["Misses"]
-    assert "ucm:gpu_hbm_hit_tokens_total" in pie_targets["Misses"]
-    assert "ucm:ucm_hit_tokens_total" in pie_targets["Misses"]
-    assert "vllm:prefix_cache_queries_total" not in pie_targets["Misses"]
+    misses_primary, misses_fallback = pie_targets["Misses"].split("\nor\n")
+    assert "ucm:total_prefix_query_tokens_total" in misses_primary
+    assert "ucm:gpu_hbm_hit_tokens_total" in misses_primary
+    assert "ucm:ucm_hit_tokens_total" in misses_primary
+    assert "vllm:prefix_cache_queries_total" not in misses_primary
     assert "vllm:external_prefix_cache_hits_total" not in pie_targets["Misses"]
-    assert pie_targets["Misses"].startswith("clamp_min(")
+    assert misses_primary.startswith("clamp_min(")
+    assert "vllm:prefix_cache_queries_total" in misses_fallback
+    assert "vllm:prefix_cache_hits_total" in misses_fallback
+    assert misses_fallback.startswith("clamp_min(")
     assert "$__rate_interval" not in pie_targets["Misses"]
 
     assert panels["E2E Request Latency"]["gridPos"]["y"] == 8
@@ -2540,6 +2584,7 @@ def layerwise_connector(request):
     connector._dumped_layer_ids = set()
     connector._layerwise_load_start_by_layer = {}
     connector._layerwise_layer_load_duration_sum_ms = 0.0
+    connector._layerwise_layer_load_wait_duration_sum_ms = 0.0
     connector._layerwise_load_bytes = 0
     connector._layerwise_save_bytes = 0
     connector.need_load = False
@@ -2686,9 +2731,10 @@ def test_layerwise_records_per_layer_load_duration_and_batch_sum():
     connector._failure_req_ids = set()
     connector._layerwise_load_start_by_layer = {0: 1.0}
     connector._layerwise_layer_load_duration_sum_ms = 0.0
+    connector._layerwise_layer_load_wait_duration_sum_ms = 0.0
     connector._layerwise_load_bytes = 0
 
-    times = iter([1.03])
+    times = iter([1.01, 1.03])
     original_perf_counter = ucm_connector_module.time.perf_counter
     ucm_connector_module.time.perf_counter = lambda: next(times)
     try:
@@ -2697,14 +2743,15 @@ def test_layerwise_records_per_layer_load_duration_and_batch_sum():
         ucm_connector_module.time.perf_counter = original_perf_counter
 
     assert fake_ucmmetrics.updated == [
-        {"layerwise_layer_load_duration_ms": pytest.approx(30.0)},
         {
             "layerwise_batch_load_duration_sum_ms": pytest.approx(30.0),
+            "layerwise_batch_load_wait_duration_sum_ms": pytest.approx(20.0),
             "load_bytes_total": 128,
         },
     ]
     assert connector._layerwise_load_start_by_layer == {}
     assert connector._layerwise_layer_load_duration_sum_ms == 0.0
+    assert connector._layerwise_layer_load_wait_duration_sum_ms == 0.0
     assert connector._layerwise_load_bytes == 0
 
 
@@ -2790,7 +2837,7 @@ def _create_metrics_test_store(monkeypatch, kind, launch_config, store_config):
     connector._role = KVConnectorRole.SCHEDULER
     # A non-owner scheduler does not need a GPU layout or shared-memory setup.
     connector._vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(data_parallel_rank=1)
+        parallel_config=SimpleNamespace(data_parallel_rank=1, tensor_parallel_size=1)
     )
     calls = []
 
@@ -2982,19 +3029,28 @@ def test_sparse_utils_annotations_resolve_with_torch_stub():
         assert get_type_hints(function)["return"] is int
 
 
-class DeferredLoadWaits:
-    """Control completion without racing real threads in protocol tests."""
+class RecordingEventDevice:
+    """NPU device stub tracking event create/destroy and synchronize calls."""
 
     def __init__(self):
-        self.futures = {}
+        self.created = []
+        self.destroyed = []
+        self.syncs = 0
+        self._next_handle = 100
 
-    def submit(self, wait, task):
-        future = Future()
-        self.futures[task] = future
-        return future
+    def synchronize(self):
+        self.syncs += 1
+
+    def get_event_handle(self):
+        self._next_handle += 1
+        self.created.append(self._next_handle)
+        return self._next_handle
+
+    def destroy_event_handle(self, event_handle):
+        self.destroyed.append(event_handle)
 
 
-def _async_fawa_worker(has_window=True):
+def _async_fawa_worker(has_window=True, load_async=True):
     from ucm.integration.vllm.hma_connector import (
         FAWARequestDispatchMeta,
         UCMFAWAConnector,
@@ -3005,21 +3061,29 @@ def _async_fawa_worker(has_window=True):
     connector = object.__new__(UCMFAWAConnector)
     connector.is_v41_layout = True
     connector.is_mla = False
-    connector.device = SimpleNamespace(synchronize=Mock())
+    connector.enable_event_sync = True
+    connector.device = RecordingEventDevice()
     connector.fa_store = SimpleNamespace(
-        wait=Mock(), load_data=Mock(return_value=object())
+        check=Mock(return_value=False),
+        wait=Mock(),
+        load_data=Mock(return_value=object()),
     )
     connector.wa_store = (
-        SimpleNamespace(wait=Mock(), load_data=Mock(return_value=object()))
+        SimpleNamespace(
+            check=Mock(return_value=False),
+            wait=Mock(),
+            load_data=Mock(return_value=object()),
+        )
         if has_window
         else None
     )
     connector.window_group_ids = [1] if has_window else []
     connector.file_size = {"FA": 100, "WA": 40}
     connector._pending_fawa_loads = {}
+    connector._async_load_event_refs = {}
     connector._failed_fawa_loads = set()
-    connector._load_wait_executor = DeferredLoadWaits()
-    connector._load_wait_workers = 2
+    connector._async_dump_req_ids = set()
+    connector._async_load_timeout_s = 30
     connector._finished_async_load_req_ids = set()
     connector._invalid_block_ids = set()
     connector._connector_worker_meta = SimpleNamespace(mark_failed=Mock())
@@ -3033,7 +3097,7 @@ def _async_fawa_worker(has_window=True):
                 load_keys=[b"a", b"b"],
                 load_hash_end=2,
                 load_vllm_block_ids=([10, 11], [10]) if has_window else ([10, 11],),
-                load_async=True,
+                load_async=load_async,
             )
         }
     )
@@ -3041,9 +3105,6 @@ def _async_fawa_worker(has_window=True):
         is_scheduler=False, use_consistency_manager=True
     )
     connector._rank_consistency.finish_dump = Mock()
-    connector._rank_consistency.check_load = Mock(
-        side_effect=AssertionError("async loads must run Store.wait, not check")
-    )
     return connector
 
 
@@ -3056,7 +3117,11 @@ def test_fawa_async_load_drains_before_releasing_cancelled_request(has_window, f
     if failure == "submit":
         failing_store.load_data.side_effect = RuntimeError("submit failed")
     connector.start_load_kv(None)
-    submitted = list(connector._load_wait_executor.futures.items())
+    submitted = [
+        store
+        for store in (connector.fa_store, connector.wa_store)
+        if store is not None and store.load_data.side_effect is None
+    ]
     if submitted:
         calls = connector.fa_store.load_data.call_count
         connector.start_load_kv(None)
@@ -3064,13 +3129,10 @@ def test_fawa_async_load_drains_before_releasing_cancelled_request(has_window, f
         assert connector.get_transfer_results({"req"}) == KVConnectorTransferResults()
         assert not connector._failed_fawa_loads
         connector._connector_worker_meta.mark_failed.assert_not_called()
-        for index, (task, future) in enumerate(submitted):
-            if failure == "both_wait" or (
-                failure == "wait" and task is failing_store.load_data.return_value
-            ):
-                future.set_exception(RuntimeError("wait failed"))
-            else:
-                future.set_result(None)
+        for index, store in enumerate(submitted):
+            store.check.return_value = True
+            if failure == "both_wait" or (failure == "wait" and store is failing_store):
+                store.wait.side_effect = RuntimeError("wait failed")
             if index < len(submitted) - 1:
                 assert (
                     connector.get_transfer_results(set())
@@ -3098,52 +3160,157 @@ def test_fawa_async_load_drains_before_releasing_cancelled_request(has_window, f
         ]
 
 
-def test_fawa_background_wait_times_out_but_keeps_hbm_until_both_tasks_drain():
-    """An always-incomplete Store.check must not bypass timeout/cancel/drain."""
-    connector = _async_fawa_worker()
-    connector._load_wait_executor = None
-    timed_out = {label: threading.Event() for label in ("FA", "WA")}
-    drain = {label: threading.Event() for label in ("FA", "WA")}
-    cancelled = []
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_fawa_async_load_events_outlive_start_load_kv(shutdown):
+    """Async task events must survive until each store wait drains."""
+    connector = _async_fawa_worker(has_window=True)
+    connector.start_load_kv(None)
 
-    def wait(label):
-        # Emulate the Store contract: deadline -> cancel -> drain -> exception.
-        assert not drain[label].wait(0.02)
-        cancelled.append(label)
-        timed_out[label].set()
-        assert drain[label].wait(5), "test did not release the simulated I/O"
+    # Waits still pending: nothing released, one shared event per request.
+    assert connector.device.destroyed == []
+    assert len(connector.device.created) == 1
+    pending = connector._pending_fawa_loads["req"]
+    assert pending.event_handle == connector.device.created[0]
+
+    # One wait drains: the request's event stays for the other task.
+    connector.fa_store.check.return_value = True
+    assert connector.get_finished(set()) == (None, None)
+    assert connector.device.destroyed == []
+
+    # The last wait drains: the request's event is released exactly once.
+    if shutdown:
+        prior_checks = connector.wa_store.check.call_count
+        connector.shutdown()
+        assert connector.wa_store.check.call_count == prior_checks
+    else:
+        connector.wa_store.check.return_value = True
+        assert connector.get_finished(set()) == (None, {"req"})
+    connector.fa_store.wait.assert_called_once()
+    connector.wa_store.wait.assert_called_once()
+    assert connector.device.destroyed == connector.device.created
+    assert not connector._pending_fawa_loads
+
+
+def test_fawa_shares_pre_forward_event_until_last_request_drains():
+    connector = _async_fawa_worker()
+    metadata = connector._get_connector_metadata()
+    metadata.request_meta["second"] = copy.copy(metadata.request_meta["req"])
+    stores = (connector.fa_store, connector.wa_store)
+    done = set()
+    for store in stores:
+        store.load_data.side_effect = lambda *args, **kwargs: object()
+        store.check.side_effect = lambda task: task in done
+
+    connector.bind_connector_metadata(metadata)
+    assert len(connector.device.created) == 1
+    handle = connector.device.created[0]
+    for store in stores:
+        store.load_data.assert_not_called()
+
+    connector.start_load_kv(None)
+    connector.clear_connector_metadata()
+    for store in stores:
+        assert [
+            call.kwargs["prerequisite_handle"]
+            for call in store.load_data.call_args_list
+        ] == [handle, handle]
+    assert connector.device.created == [handle]
+    assert connector.device.destroyed == []
+
+    done.update(load.task for load in connector._pending_fawa_loads["req"].tasks)
+    assert connector.get_finished(set()) == (None, {"req"})
+    assert connector.device.destroyed == []
+
+    connector.shutdown()
+    assert connector.device.destroyed == [handle]
+    assert connector._async_load_event_refs == {}
+
+
+def test_fawa_releases_pre_forward_event_without_submitting():
+    connector = _async_fawa_worker()
+    connector.bind_connector_metadata(connector._get_connector_metadata())
+    assert len(connector.device.created) == 1
+
+    connector.clear_connector_metadata()
+    connector.shutdown()
+    assert connector.device.destroyed == connector.device.created
+    assert connector._async_load_event_refs == {}
+
+
+def test_fawa_async_load_event_released_when_wait_fails():
+    connector = _async_fawa_worker(has_window=False)
+    connector.start_load_kv(None)
+    assert connector.device.destroyed == []
+    connector.fa_store.check.return_value = True
+    connector.fa_store.wait.side_effect = RuntimeError("DMA failed")
+    result = connector.get_transfer_results(set())
+    assert result.failed_recving == {"req"}
+    assert connector.device.destroyed == connector.device.created
+
+
+def test_fawa_async_load_event_released_when_submit_fails():
+    connector = _async_fawa_worker(has_window=True)
+    connector.fa_store.load_data.side_effect = RuntimeError("submit failed")
+    connector.start_load_kv(None)
+    # Never submitted: the owned event is released immediately.
+    assert connector.device.destroyed == connector.device.created
+    assert len(connector.device.created) == 1
+    assert connector._failed_fawa_loads == {"req"}
+
+
+def test_fawa_sync_load_event_released_after_wait():
+    """Sync loads share one step event: passed to the stores, destroyed after the wait."""
+    _reset_fakes()
+    connector = _async_fawa_worker(has_window=True, load_async=False)
+    connector.start_load_kv(None)
+
+    # One shared event reached both stores as the prerequisite handle.
+    assert len(connector.device.created) == 1
+    handle = connector.device.created[0]
+    fa_kwargs = connector.fa_store.load_data.call_args.kwargs
+    wa_kwargs = connector.wa_store.load_data.call_args.kwargs
+    assert fa_kwargs["prerequisite_handle"] == handle
+    assert wa_kwargs["prerequisite_handle"] == handle
+
+    # Drained inside the call: the shared event is destroyed exactly once.
+    assert connector.device.destroyed == [handle]
+    assert not connector._pending_fawa_loads
+
+
+def test_fawa_waits_on_expired_tasks_and_keeps_hbm_until_both_tasks_drain(monkeypatch):
+    connector = _async_fawa_worker()
+    now = 100.0
+    monkeypatch.setattr(ucm_connector_module.time, "monotonic", lambda: now)
+
+    def wait(task):
+        assert not connector.device.destroyed
+        connector._connector_worker_meta.mark_failed.assert_not_called()
         raise TimeoutError("Store timeout after draining")
 
-    for label, store in (("FA", connector.fa_store), ("WA", connector.wa_store)):
-        store.check = Mock(return_value=False)
-        store.wait = lambda task, label=label: wait(label)
-    try:
-        connector.start_load_kv(None)
-        futures = {
-            t.label: t.wait_future for t in connector._pending_fawa_loads["req"].tasks
-        }
-        assert all(event.wait(2) for event in timed_out.values())
-        assert set(cancelled) == {"FA", "WA"}
-        assert connector.get_transfer_results({"req"}) == KVConnectorTransferResults()
-        drain["FA"].set()
-        with pytest.raises(TimeoutError):
-            futures["FA"].result(timeout=2)
-        assert connector.get_transfer_results({"req"}) == KVConnectorTransferResults()
-        assert connector.get_block_ids_with_load_errors() == set()
-        drain["WA"].set()
-        with pytest.raises(TimeoutError):
-            futures["WA"].result(timeout=2)
-        assert connector.get_transfer_results({"req"}) == KVConnectorTransferResults(
-            finished_recving={"req"}, failed_recving={"req"}
-        )
-        assert not connector._rank_consistency._load_task_contexts
-        connector.fa_store.check.assert_not_called()
-        connector.wa_store.check.assert_not_called()
-    finally:
-        for event in drain.values():
-            event.set()
-        connector.shutdown()
-    assert connector._load_wait_executor is None
+    connector.fa_store.wait.side_effect = wait
+    connector.wa_store.wait.side_effect = wait
+    connector.start_load_kv(None)
+    connector._pending_fawa_loads["req"].tasks[1].submitted_at = 101.0
+
+    now = 129.0
+    assert connector.get_transfer_results({"req"}) == KVConnectorTransferResults()
+    connector.fa_store.wait.assert_not_called()
+    connector.wa_store.wait.assert_not_called()
+
+    now = 130.0
+    assert connector.get_transfer_results({"req"}) == KVConnectorTransferResults()
+    connector.fa_store.wait.assert_called_once()
+    connector.wa_store.wait.assert_not_called()
+    assert not connector.device.destroyed
+    assert connector.get_block_ids_with_load_errors() == set()
+
+    now = 131.0
+    assert connector.get_transfer_results({"req"}) == KVConnectorTransferResults(
+        finished_recving={"req"}, failed_recving={"req"}
+    )
+    connector.wa_store.wait.assert_called_once()
+    assert connector.device.destroyed == connector.device.created
+    assert not connector._rank_consistency._load_task_contexts
 
 
 def test_fawa_legacy_protocol_fails_closed_only_after_io_drains(monkeypatch):
@@ -3152,10 +3319,10 @@ def test_fawa_legacy_protocol_fails_closed_only_after_io_drains(monkeypatch):
     monkeypatch.setattr(hma, "KVConnectorTransferResults", None)
     connector = _async_fawa_worker()
     connector.start_load_kv(None)
-    futures = list(connector._load_wait_executor.futures.values())
-    futures[0].set_exception(RuntimeError("FA failed"))
+    connector.fa_store.check.return_value = True
+    connector.fa_store.wait.side_effect = RuntimeError("FA failed")
     assert connector.get_finished({"req"}) == (None, None)
-    futures[1].set_result(None)
+    connector.wa_store.check.return_value = True
     with pytest.raises(
         RuntimeError, match="lacks KVConnectorTransferResults.failed_recving"
     ):
@@ -3171,22 +3338,21 @@ def test_fawa_legacy_protocol_still_reports_successful_async_completion(monkeypa
     connector = _async_fawa_worker()
     connector.start_load_kv(None)
     assert connector.get_finished({"req"}) == (None, None)
-    for future in connector._load_wait_executor.futures.values():
-        future.set_result(None)
+    connector.fa_store.check.return_value = True
+    connector.wa_store.check.return_value = True
     assert connector.get_finished({"req"}) == (None, {"req"})
     assert connector.get_finished(set()) == (None, None)
 
 
-def test_fawa_background_not_found_updates_rank_consistency_on_worker_thread():
+def test_fawa_wait_not_found_updates_rank_consistency():
     from ucm.store.pipeline.errors import StoreNotFoundError
 
     connector = _async_fawa_worker(False)
     connector.start_load_kv(None)
-    future = next(iter(connector._load_wait_executor.futures.values()))
-    # Completion in the background does not mutate the rank-consistency state.
     mark_missing = Mock()
     connector._rank_consistency._mark_load_context_missing = mark_missing
-    future.set_exception(StoreNotFoundError("missing"))
+    connector.fa_store.check.return_value = True
+    connector.fa_store.wait.side_effect = StoreNotFoundError("missing")
     mark_missing.assert_not_called()
     result = connector.get_transfer_results(set())
     assert result.failed_recving == {"req"}
@@ -3198,10 +3364,10 @@ def test_outer_connector_exposes_failed_recving_after_all_groups_drain():
     outer = object.__new__(UCMConnector)
     outer.connector = worker
     worker.start_load_kv(None)
-    futures = list(worker._load_wait_executor.futures.values())
-    futures[0].set_exception(RuntimeError("FA failed"))
+    worker.fa_store.check.return_value = True
+    worker.fa_store.wait.side_effect = RuntimeError("FA failed")
     assert outer.get_transfer_results(set()) == KVConnectorTransferResults()
-    futures[1].set_result(None)
+    worker.wa_store.check.return_value = True
     assert outer.get_transfer_results(set()) == KVConnectorTransferResults(
         finished_recving={"req"}, failed_recving={"req"}
     )
@@ -3225,9 +3391,9 @@ def test_fawa_records_only_successful_load_task_bytes():
     failed_requests = []
     connector._handle_load_err = failed_requests.append
     tasks = [
-        FAWALoadTask("req-1", "FA", None, "fa", 2),
-        FAWALoadTask("req-1", "WA", None, "wa", 1),
-        FAWALoadTask("req-2", "WA", None, "failed", 1),
+        FAWALoadTask("req-1", "FA", "fa", 2, submitted_at=0.0),
+        FAWALoadTask("req-1", "WA", "wa", 1, submitted_at=0.0),
+        FAWALoadTask("req-2", "WA", "failed", 1, submitted_at=0.0),
     ]
 
     connector._wait_all_load_task(tasks)
@@ -3261,12 +3427,15 @@ def test_fawa_records_submitted_save_bytes():
     connector._poll_completed_dump_tasks = lambda: None
     connector.tp_size = 1
     connector.tp_rank = 0
+    connector.dump_owner_size = 1
+    connector.dump_owner_rank = 0
+    connector._async_dump_req_ids = set()
     connector.wa_dump_block_wise = False
     connector.tp_dump_tasks = {}
     connector.file_size = {"FA": 100, "WA": 40}
     connector._extract_fa_ptr = lambda *args: np.zeros((1, 1), dtype=np.uint64)
     connector._extract_wa_ptr = lambda *args: np.zeros((1, 1), dtype=np.uint64)
-    connector._get_dump_event_handle = lambda: 7
+    connector._get_event_handle = lambda: 7
     connector._submit_dump_task = (
         lambda label, store, keys, ptrs, event_handle, *_args, **_kwargs: (
             FAWADumpTask(label, store, object(), len(keys), event_handle)
@@ -3281,31 +3450,25 @@ def test_fawa_records_submitted_save_bytes():
 
 
 def test_cache_load_h2d_duration_records_stream_synchronize_only():
-    header = (REPO_ROOT / "ucm" / "store" / "cache" / "cc" / "load_queue.h").read_text(
+    source = (REPO_ROOT / "ucm" / "store" / "cache" / "v2" / "load_queue.h").read_text(
         encoding="utf-8"
     )
-    source = (REPO_ROOT / "ucm" / "store" / "cache" / "cc" / "load_queue.cc").read_text(
-        encoding="utf-8"
-    )
-
-    assert "double h2dBatchStartTp_{0.0};" not in header
-    assert "firstH2dReadyTp" not in header
-    assert "firstH2dReadyTp" not in source
-    assert "double h2dBatchStartTp = 0.0;" not in source
-    assert "double& h2dBatchStartTp" not in header
-    assert "double& h2dBatchStartTp" not in source
-    assert "h2dBatchStartTp_" not in source
-    assert "auto tpH2dSyncStart = NowTime::Now();" in source
-    assert "auto h2dSyncMs = (NowTime::Now() - tpH2dSyncStart) * 1e3;" in source
+    synchronize = source.split("Status SynchronizeH2d(", 1)[1].split(
+        "void FinishShard(", 1
+    )[0]
+    start = synchronize.index("const auto startTp = NowTime::Now();")
+    sync = synchronize.index("auto s = stream.Synchronize();")
+    duration = synchronize.index('NAME_TO_METRIC_ID("cache_h2d_sync_ms")')
+    elapsed = synchronize.index("(NowTime::Now() - startTp) * 1e3")
+    assert start < sync < duration < elapsed
     assert "cache_h2d_bandwidth_gbps" not in source
-    assert "auto h2dSyncMs = (NowTime::Now() - tpH2dSubmitted) * 1e3;" not in source
 
 
 def test_cache_store_uses_single_shard_counter_per_operation():
-    cache_dir = REPO_ROOT / "ucm" / "store" / "cache" / "cc"
+    cache_dir = REPO_ROOT / "ucm" / "store" / "cache" / "v2"
     trans_manager = (cache_dir / "trans_manager.h").read_text(encoding="utf-8")
-    load_queue = (cache_dir / "load_queue.cc").read_text(encoding="utf-8")
-    dump_queue = (cache_dir / "dump_queue.cc").read_text(encoding="utf-8")
+    load_queue = (cache_dir / "load_queue.h").read_text(encoding="utf-8")
+    dump_queue = (cache_dir / "dump_queue.h").read_text(encoding="utf-8")
     buffer_manager = (cache_dir / "buffer_manager.h").read_text(encoding="utf-8")
     source = trans_manager + load_queue + dump_queue + buffer_manager
 
@@ -3318,107 +3481,22 @@ def test_cache_store_uses_single_shard_counter_per_operation():
     assert 'NAME_TO_METRIC_ID("cache_lookup_miss_blocks_total")' in buffer_manager
 
 
-def test_cache_dump_d2h_metrics_require_event_ready_timestamp():
-    source = (REPO_ROOT / "ucm" / "store" / "cache" / "cc" / "dump_queue.cc").read_text(
+def test_cache_dump_d2h_metrics_measure_stream_synchronize():
+    source = (REPO_ROOT / "ucm" / "store" / "cache" / "v2" / "dump_queue.h").read_text(
         encoding="utf-8"
     )
-
-    stream_header = (REPO_ROOT / "ucm" / "shared" / "trans" / "stream.h").read_text(
-        encoding="utf-8"
-    )
-    cuda_header = (
-        REPO_ROOT / "ucm" / "shared" / "trans" / "cuda" / "cuda_stream.h"
-    ).read_text(encoding="utf-8")
-    cuda_source = (
-        REPO_ROOT / "ucm" / "shared" / "trans" / "cuda" / "cuda_stream.cc"
-    ).read_text(encoding="utf-8")
-    ascend_header = (
-        REPO_ROOT / "ucm" / "shared" / "trans" / "ascend" / "ascend_stream.h"
-    ).read_text(encoding="utf-8")
-    ascend_source = (
-        REPO_ROOT / "ucm" / "shared" / "trans" / "ascend" / "ascend_stream.cc"
-    ).read_text(encoding="utf-8")
-
-    assert "struct StreamEventTimer" not in stream_header
-    assert "RecordEventTimerStart" not in stream_header
-    assert "RecordEventTimerEnd" not in stream_header
-    assert "EventElapsedTimeMs" not in stream_header
-    assert "DestroyEventTimer" not in stream_header
-
-    assert "RecordEventTimerStart" not in cuda_header
-    assert "RecordEventTimerEnd" not in cuda_header
-    assert "EventElapsedTimeMs" not in cuda_header
-    assert "DestroyEventTimer" not in cuda_header
-    assert "CudaEventTimer" not in cuda_source
-    assert "cudaEventCreate(&eventTimer->start)" not in cuda_source
-    assert "cudaEventRecord(eventTimer->start, stream_)" not in cuda_source
-    assert "cudaEventRecord(eventTimer->end, stream_)" not in cuda_source
-    assert "cudaEventSynchronize(eventTimer->end)" not in cuda_source
-    assert (
-        "cudaEventElapsedTime(&elapsedMs, eventTimer->start, eventTimer->end)"
-        not in cuda_source
-    )
-
-    assert "RecordEventTimerStart" not in ascend_header
-    assert "RecordEventTimerEnd" not in ascend_header
-    assert "EventElapsedTimeMs" not in ascend_header
-    assert "DestroyEventTimer" not in ascend_header
-    assert "AscendEventTimer" not in ascend_source
-    assert "aclrtCreateEvent(&eventTimer->start)" not in ascend_source
-    assert "aclrtRecordEvent(eventTimer->start, stream_)" not in ascend_source
-    assert "aclrtRecordEvent(eventTimer->end, stream_)" not in ascend_source
-    assert "aclrtSynchronizeEvent(eventTimer->end)" not in ascend_source
-    assert (
-        "aclrtEventElapsedTime(&elapsedMs, eventTimer->start, eventTimer->end)"
-        not in ascend_source
-    )
-
-    assert "eventReadyTp->store(NowTime::Now(), std::memory_order_release);" in source
-    assert "auto ready = eventReadyTp->load(std::memory_order_acquire);" in source
-    assert "auto tpSyncStart = NowTime::Now();" in source
-    assert "auto tpSyncStream = NowTime::Now();" in source
-    assert "auto d2hMs = std::max(0.0, tpSyncStream - tpSyncStart) * 1e3;" in source
-    assert "auto tpBackendSubmitStart = NowTime::Now();" in source
-    assert "(tpEnd - tpBackendSubmitStart) * 1e3" in source
-    assert 'NAME_TO_METRIC_ID("cache_d2h_callback_wait_ms")' not in source
-    assert "auto dumpStartTp = NowTime::Now();" in source
-    assert "std::shared_ptr<std::atomic<double>> d2hEndTp" not in source
-    assert "auto endCbStatus = stream.AppendCallback" not in source
-    assert "d2hEndTp" not in source
-    assert "auto tp = NowTime::Now();" not in source
-    assert "auto d2hStartTp = tpMakeBuffer;" not in source
-    assert "d2hStartTp = std::max(d2hStartTp, ready);" not in source
-    assert "tpSyncStream - ready" not in source
-    assert "end - ready" not in source
-    assert "Trans::StreamEventTimer d2hEventTimer" not in source
-    assert "RecordEventTimerStart" not in source
-    assert "RecordEventTimerEnd" not in source
-    assert "EventElapsedTimeMs" not in source
-    assert "DestroyEventTimer" not in source
-    assert "auto copyStream = stream.NextStream();" not in source
-    assert "DeviceToHostAsync(stream, shard.addrs.data(), host)" in source
-    assert "if (eventReadyTp && copiedShards > 0)" not in source
+    complete = source.split("Status CompleteD2h(", 1)[1].split(
+        "Status SubmitBackendDump(", 1
+    )[0]
+    start = complete.index("const auto startTp = NowTime::Now();")
+    sync = complete.index("auto s = stream.Synchronize();")
+    duration = complete.index('NAME_TO_METRIC_ID("cache_d2h_duration_ms")')
+    ready = complete.index("handle.MarkReady()")
+    assert start < sync < duration < ready
+    assert "(NowTime::Now() - startTp) * 1e3" in complete
+    assert "if (copiedShards > 0)" in complete
+    assert 'NAME_TO_METRIC_ID("cache_dump_backend_submit_duration_ms")' not in complete
     assert "cache_d2h_bandwidth_gbps" not in source
-
-    d2h_duration_pos = source.index('NAME_TO_METRIC_ID("cache_d2h_duration_ms")')
-    sync_start_pos = source.index("auto tpSyncStart = NowTime::Now()")
-    sync_pos = source.index("auto s = stream.Synchronize()")
-    sync_end_pos = source.index("auto tpSyncStream = NowTime::Now()")
-    d2h_ms_pos = source.index(
-        "auto d2hMs = std::max(0.0, tpSyncStream - tpSyncStart) * 1e3;"
-    )
-    backend_submit_start_pos = source.index(
-        "auto tpBackendSubmitStart = NowTime::Now()"
-    )
-    prereq_block_pos = source.index("if (eventReadyTp)")
-    ready_load_pos = source.index("auto ready = eventReadyTp->load", prereq_block_pos)
-    backend_submit_pos = source.index(
-        'NAME_TO_METRIC_ID("cache_dump_backend_submit_duration_ms")'
-    )
-
-    assert sync_start_pos < sync_pos < sync_end_pos < backend_submit_start_pos
-    assert sync_end_pos < d2h_ms_pos < d2h_duration_pos < backend_submit_pos
-    assert prereq_block_pos < ready_load_pos < backend_submit_pos
 
 
 def test_h2d_d2h_bandwidth_metrics_are_not_configured_or_recorded():
@@ -3428,8 +3506,8 @@ def test_h2d_d2h_bandwidth_metrics_are_not_configured_or_recorded():
     sources = "\n".join(
         path.read_text(encoding="utf-8")
         for path in (
-            REPO_ROOT / "ucm" / "store" / "cache" / "cc" / "load_queue.cc",
-            REPO_ROOT / "ucm" / "store" / "cache" / "cc" / "dump_queue.cc",
+            REPO_ROOT / "ucm" / "store" / "cache" / "v2" / "load_queue.h",
+            REPO_ROOT / "ucm" / "store" / "cache" / "v2" / "dump_queue.h",
             REPO_ROOT / "ucm" / "store" / "mooncakestore" / "cc" / "load_queue.cc",
             REPO_ROOT / "ucm" / "store" / "mooncakestore" / "cc" / "dump_queue.cc",
             REPO_ROOT
@@ -3487,26 +3565,40 @@ def test_pipeline_dashboard_orders_cache_bandwidth_rows():
     )
     panels = {panel["title"]: panel for panel in dashboard["panels"]}
 
-    assert panels["Cache Load Bandwidth (aggregated)"]["gridPos"]["y"] == 25
-    assert panels["Cache Dump Bandwidth (aggregated)"]["gridPos"]["y"] == 25
-    assert panels["Cache Load Bandwidth (per task)"]["gridPos"]["y"] == 33
-    assert panels["Cache Dump Bandwidth (per task)"]["gridPos"]["y"] == 33
-    assert "Cache Load H2D Bandwidth (per task)" not in panels
-    assert "Cache Dump D2H Bandwidth (per task)" not in panels
-    assert panels["Cache Load Backend Wait Duration"]["gridPos"] == {
+    assert panels["Cache Load Queue Status"]["gridPos"] == {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 49,
+        "y": 25,
     }
+    assert panels["Cache Dump Queue Status"]["gridPos"] == {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 25,
+    }
+    assert panels["Cache Load Bandwidth (aggregated)"]["gridPos"]["y"] == 33
+    assert panels["Cache Dump Bandwidth (aggregated)"]["gridPos"]["y"] == 33
+    assert panels["Cache Load Bandwidth (per task)"]["gridPos"]["y"] == 41
+    assert panels["Cache Dump Bandwidth (per task)"]["gridPos"]["y"] == 41
+    assert "Cache Load H2D Bandwidth (per task)" not in panels
+    assert "Cache Dump D2H Bandwidth (per task)" not in panels
+    assert panels["Cache Load Shard Metrics"]["gridPos"] == {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 57,
+    }
+    assert "Cache Load H2D Submit Cost" not in panels
+    assert "Cache Load Backend Wait Duration" not in panels
     assert panels["Cache Dump Wait Compute Duration"]["gridPos"] == {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 49,
+        "y": 57,
     }
-    assert panels["Cache Load H2D Duration"]["gridPos"]["y"] == 57
-    assert "Cache Dump D2H Duration (include wait compute)" in panels
+    assert panels["Cache Load H2D Sync Duration"]["gridPos"]["y"] == 65
+    assert "Cache Dump D2H Sync Duration" in panels
     assert "Cache Dump D2H Duration" not in panels
     assert panels["Cache Lookup Duration"]["gridPos"] == {
         "h": 8,
@@ -3514,11 +3606,17 @@ def test_pipeline_dashboard_orders_cache_bandwidth_rows():
         "x": 0,
         "y": 81,
     }
-    assert panels["Cache Dump Backend Wait Duration"]["gridPos"] == {
+    assert panels["Cache Dump Backend Submit Duration"]["gridPos"] == {
         "h": 8,
         "w": 12,
         "x": 12,
         "y": 81,
+    }
+    assert panels["Cache Dump Backend Wait Duration"]["gridPos"] == {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 89,
     }
     assert panels["Cache Lookup Backend Duration"]["gridPos"] == {
         "h": 8,
@@ -3544,34 +3642,53 @@ def test_pipeline_dashboard_cache_load_breakdown_uses_backend_submit():
     }
 
     assert set(targets) == {
-        "queue wait",
+        "H2D sync",
+        "waiting queue wait",
         "backend submit",
         "backend wait",
-        "H2D sync",
-        "h2d submit & other",
+        "cache ready wait",
+        "H2D submit",
+        "running queue wait",
     }
+    assert "cache_h2d_sync_ms" in targets["H2D sync"]["expr"]
+    assert "cache_load_queue_wait_duration_ms" in targets["waiting queue wait"]["expr"]
     assert "cache_load_backend_submit_duration_ms" in targets["backend submit"]["expr"]
-    assert "cache_shard_backend_wait_ms" in targets["backend wait"]["expr"]
-    residual = targets["h2d submit & other"]["expr"]
+    assert "cache_task_total_backend_wait_ms" in targets["backend wait"]["expr"]
+    assert "cache_task_total_ready_wait_ms" in targets["cache ready wait"]["expr"]
+    assert "cache_task_total_h2d_submit_ms" in targets["H2D submit"]["expr"]
+    residual = targets["running queue wait"]["expr"]
     for metric in (
         "cache_load_duration_ms",
+        "cache_h2d_sync_ms",
         "cache_load_queue_wait_duration_ms",
         "cache_load_backend_submit_duration_ms",
-        "cache_shard_backend_wait_ms",
-        "cache_h2d_sync_ms",
+        "cache_task_total_backend_wait_ms",
+        "cache_task_total_ready_wait_ms",
+        "cache_task_total_h2d_submit_ms",
     ):
         assert metric in residual
+    assert "cache_shard_running_queue_wait_ms" not in residual
     description = panel["description"]
-    assert "`queue wait`：指标 `ucm:cache_load_queue_wait_duration_ms`；" in description
+    assert "本面板所有曲线均为**任务级**指标" in description
+    assert (
+        "`waiting queue wait`：指标 `ucm:cache_load_queue_wait_duration_ms`；"
+        in description
+    )
     assert (
         "`backend submit`：指标 `ucm:cache_load_backend_submit_duration_ms`；"
         in description
     )
-    assert "`backend wait`：指标 `ucm:cache_shard_backend_wait_ms`；" in description
+    assert (
+        "`backend wait`：指标 `ucm:cache_task_total_backend_wait_ms`；" in description
+    )
+    assert (
+        "`cache ready wait`：指标 `ucm:cache_task_total_ready_wait_ms`；" in description
+    )
+    assert "`H2D submit`：指标 `ucm:cache_task_total_h2d_submit_ms`；" in description
     assert "`H2D sync`：指标 `ucm:cache_h2d_sync_ms`；" in description
     assert (
-        "`h2d submit & other`：计算方法 `Load 总耗时 - queue wait - "
-        "backend submit - backend wait - H2D sync`；" in description
+        "`running queue wait`：计算方式 `ucm:cache_load_duration_ms` "
+        "减去上面六段的平均耗时" in description
     )
 
 

@@ -26,9 +26,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
+#include <variant>
 #include <vector>
 
 namespace kv {
@@ -37,9 +40,29 @@ using TaskId = std::uint64_t;
 using MRHandle = std::uint64_t;
 using NodeId = std::uint64_t;
 constexpr std::size_t kCacheKeySizeBytes = 8;
-using CacheKey = std::array<std::byte, kCacheKeySizeBytes>;
+using BinaryKey = std::array<std::byte, kCacheKeySizeBytes>;
+// Owns either an encoded key or an engine key awaiting resolution.
+class CacheKey {
+public:
+    CacheKey() = default;
 
-// KV protocol requires 512B alignment for device buffers and offsets.
+    static CacheKey FromBytes(BinaryKey key) { return CacheKey(key); }
+    static CacheKey FromString(std::string key) { return CacheKey(std::move(key)); }
+
+    const BinaryKey* TryGetBinaryKey() const { return std::get_if<BinaryKey>(&value_); }
+    const std::string* TryGetStringKey() const { return std::get_if<std::string>(&value_); }
+
+    bool operator==(const CacheKey& other) const { return value_ == other.value_; }
+    bool operator!=(const CacheKey& other) const { return !(*this == other); }
+
+private:
+    explicit CacheKey(BinaryKey key) : value_(key) {}
+    explicit CacheKey(std::string key) : value_(std::move(key)) {}
+
+    std::variant<BinaryKey, std::string> value_{BinaryKey{}};
+};
+
+// Alignment used by callers that allocate padded device buffers.
 constexpr std::uint32_t kAlignmentBytes = 512;
 
 constexpr TaskId kInvalidTaskId = 0;
@@ -95,9 +118,21 @@ struct Status {
     static Status Error(StatusCode c, std::string msg) { return Status{c, std::move(msg)}; }
 };
 
+// Per-request namespace and work that must finish before IO dispatch.
+struct IoOptions {
+    // Base storage namespace for the request. The client may refine it per engine key
+    // using cache group, pool, or pipeline stage information.
+    std::string kvns;
+    // Runs once on the client worker; captured resources must remain valid until completion.
+    std::function<Status()> prerequisite;
+};
+
 struct QueryResult {
     std::vector<std::uint8_t> exists;
     std::uint32_t prefixHitKeys{0};
+    // Logical bytes in input order. Read only for successful hits.
+    // Zero for an unconfigured namespace. Empty when no sizes are configured.
+    std::vector<std::size_t> valueSizes{};
 };
 
 enum class MemoryType {
@@ -205,10 +240,17 @@ struct TransportConfig {
 
 enum class SharedProviderMode : std::uint8_t { INDEPENDENT = 0, SHARED = 1 };
 
+enum class InferenceEngine : std::uint8_t { GENERIC = 0, VLLM_ASCEND = 1, SGLANG = 2 };
+
+struct KeyResolutionConfig {
+    InferenceEngine engine{InferenceEngine::GENERIC};
+};
+
 struct KvClientConfig {
     // Loads client configuration from a key-value file without initializing a client.
     static Status LoadFromFile(const std::string& configPath, KvClientConfig& config);
 
+    KeyResolutionConfig keyResolution;
     std::string clientId;
     std::vector<std::string> viewServiceAddrs;
 
@@ -221,6 +263,7 @@ struct KvClientConfig {
     bool useBatchIoForSingleKey{true};
     SharedProviderMode sharedProviderMode{SharedProviderMode::INDEPENDENT};
     std::unordered_map<std::string, std::string> attrs;
+    std::unordered_map<std::string, std::size_t> namespaceValueSizes;
 };
 
 }  // namespace kv
