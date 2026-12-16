@@ -11,7 +11,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import wraps
-from typing import TYPE_CHECKING, Any, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -1692,6 +1692,164 @@ class UCMWorkerMetadata(KVConnectorWorkerMetadata):
         return self
 
 
+DP_LOAD_RELEASE_WINDOW_ENV = "UCM_DP_LOAD_RELEASE_WINDOW_MS"
+DP_LOAD_RELEASE_WINDOW_CONFIG_KEY = "dp_load_release_window_ms"
+
+
+class _DPLoadReleaseGate:
+    """Align async KV-load releases onto a shared monotonic tick grid across DP ranks.
+
+    In DP>1 / EP>1 mixed-mode deployments, releasing async-loaded requests at
+    arbitrary steps scatters single-rank prefills across different DP steps and
+    stalls decoding ranks on EP AllToAll barriers. Holding completed load IDs
+    until the next monotonic tick aligns sibling DP ranks onto the same prefill
+    step without cross-rank communication.
+    """
+
+    def __init__(
+        self,
+        window_ms: float,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._window_s = window_ms / 1000.0 if window_ms > 0 else 0.0
+        self._clock = clock
+        self._buffered: set[str] = set()
+        self._last_tick: Optional[int] = None
+
+    @property
+    def enabled(self) -> bool:
+        return self._window_s > 0.0
+
+    @property
+    def buffered_req_ids(self) -> frozenset[str]:
+        return frozenset(self._buffered)
+
+    def release(
+        self,
+        newly_finished: set[str],
+        *,
+        immediate: set[str] | frozenset[str] = frozenset(),
+    ) -> set[str]:
+        if not self.enabled:
+            return newly_finished
+
+        released: set[str] = set()
+        remaining = newly_finished
+        if immediate:
+            urgent_new = newly_finished & immediate
+            urgent_buffered = self._buffered & immediate
+            if urgent_new:
+                released.update(urgent_new)
+                remaining = newly_finished - urgent_new
+            if urgent_buffered:
+                released.update(urgent_buffered)
+                self._buffered.difference_update(urgent_buffered)
+
+        cur_tick = int(self._clock() // self._window_s)
+        prev_tick = self._last_tick
+        self._last_tick = cur_tick
+
+        if prev_tick is not None and cur_tick > prev_tick:
+            if self._buffered:
+                released.update(self._buffered)
+                self._buffered.clear()
+            if remaining:
+                released.update(remaining)
+            return released
+
+        if remaining:
+            self._buffered.update(remaining)
+        return released
+
+    def clear(self) -> None:
+        self._buffered.clear()
+        self._last_tick = None
+
+
+def _resolve_dp_load_release_window_ms(
+    launch_config: dict[str, Any],
+    vllm_config: "VllmConfig",
+    role: KVConnectorRole,
+) -> float:
+    raw_env = os.environ.get(DP_LOAD_RELEASE_WINDOW_ENV)
+    if raw_env is not None and raw_env.strip() != "":
+        raw: Any = raw_env.strip()
+        source = DP_LOAD_RELEASE_WINDOW_ENV
+    else:
+        raw = launch_config.get(DP_LOAD_RELEASE_WINDOW_CONFIG_KEY, 0)
+        source = DP_LOAD_RELEASE_WINDOW_CONFIG_KEY
+
+    if raw is None or raw == "":
+        return 0.0
+    if isinstance(raw, bool):
+        raise ValueError(f"{source} must be a non-negative number in ms, got {raw!r}")
+    try:
+        window_ms = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{source} must be a non-negative number in ms, got {raw!r}"
+        ) from exc
+    if not math.isfinite(window_ms) or window_ms < 0:
+        raise ValueError(f"{source} must be a non-negative finite number, got {raw!r}")
+
+    if window_ms <= 0 or role != KVConnectorRole.WORKER:
+        return 0.0
+
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    dp_size = int(getattr(parallel_config, "data_parallel_size", 1) or 1)
+    dp_rank = int(getattr(parallel_config, "data_parallel_rank", 0) or 0)
+    tp_size = int(getattr(parallel_config, "tensor_parallel_size", 1) or 1)
+    if dp_size <= 1:
+        logger.info(
+            "DP async load release window (%sms) ignored because data_parallel_size=%s.",
+            window_ms,
+            dp_size,
+        )
+        return 0.0
+
+    # Within a TP>1 group, vLLM intersects finished_recving across workers.
+    # Independent local clocks could split a release across adjacent steps and
+    # stall admission, so keep the clock-aligned gate restricted to TP=1.
+    if tp_size > 1:
+        logger.warning(
+            "DP async load release window (%sms) disabled because "
+            "tensor_parallel_size=%s > 1; clock-only alignment requires TP=1.",
+            window_ms,
+            tp_size,
+        )
+        return 0.0
+
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    is_mixed = False
+    if kv_transfer_config is not None:
+        if hasattr(kv_transfer_config, "is_kv_producer") and hasattr(
+            kv_transfer_config, "is_kv_consumer"
+        ):
+            is_mixed = bool(
+                kv_transfer_config.is_kv_producer and kv_transfer_config.is_kv_consumer
+            )
+        else:
+            is_mixed = getattr(kv_transfer_config, "kv_role", None) == "kv_both"
+    if not is_mixed:
+        kv_role = getattr(kv_transfer_config, "kv_role", None)
+        logger.info(
+            "DP async load release window (%sms) ignored because kv_role=%s "
+            "(only enabled for mixed producer+consumer).",
+            window_ms,
+            kv_role,
+        )
+        return 0.0
+
+    logger.info(
+        "DP async load release window enabled: window_ms=%s, dp_rank=%s/%s, tp_size=%s",
+        window_ms,
+        dp_rank,
+        dp_size,
+        tp_size,
+    )
+    return window_ms
+
+
 class UCMDirectConnector(KVConnectorBase_V1):
     """
     Load external KV asynchronously before the request runs its forward pass.
@@ -1834,6 +1992,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
         self._bound_async_load_event = 0
         self._async_load_event_refs: dict[int, int] = {}
         self._finished_async_load_req_ids: set[str] = set()
+        self._dp_load_release_gate = _DPLoadReleaseGate(
+            _resolve_dp_load_release_window_ms(self.launch_config, vllm_config, role)
+        )
         self.cp_world_size = 1
         self.hash_block_size = self.block_size
         self.block_size *= self.cp_world_size
@@ -3253,6 +3414,14 @@ class UCMDirectConnector(KVConnectorBase_V1):
         finished_req_ids: set[str],
     ) -> tuple[Optional[set[str]], Optional[set[str]]]:
         finished_recving = self._poll_pending_load_tasks()
+        gate = getattr(self, "_dp_load_release_gate", None)
+        if gate is not None:
+            worker_meta = getattr(self, "_connector_worker_meta", None)
+            failed_reqs = getattr(worker_meta, "load_failed_reqs", frozenset())
+            finished_recving = gate.release(
+                finished_recving,
+                immediate=finished_req_ids | failed_reqs,
+            )
         async_finished_req_ids = finished_req_ids & self._async_dump_req_ids
 
         if async_finished_req_ids:
@@ -3277,6 +3446,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
     def shutdown(self) -> None:
         if getattr(self, "_pending_load_tasks", None):
             self._poll_pending_load_tasks(wait_all=True)
+        gate = getattr(self, "_dp_load_release_gate", None)
+        if gate is not None:
+            gate.clear()
         self._release_bound_async_load_event()
         # Release the lookup pool so process exit cannot block on it.
         pool = getattr(self, "_lookup_pool", None)

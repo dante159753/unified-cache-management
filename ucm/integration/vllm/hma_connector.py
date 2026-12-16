@@ -3048,6 +3048,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         # a terminal state.  Capture this before polling because a task that
         # completes in this call must not appear in both result sets.
         pending_async_loads = set(getattr(self, "_pending_fawa_loads", {}))
+        gate = getattr(self, "_dp_load_release_gate", None)
+        if gate is not None:
+            pending_async_loads.update(gate.buffered_req_ids)
         finished_recving = self._poll_pending_fawa_loads()
         if KVConnectorTransferResults is None and self._failed_fawa_loads:
             # Legacy engines cannot identify failed multi-group requests. Fail
@@ -3057,6 +3060,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 "Async FAWA load failed after draining Store I/O; this vLLM "
                 "version lacks KVConnectorTransferResults.failed_recving: "
                 f"{sorted(self._failed_fawa_loads)}"
+            )
+        if gate is not None:
+            finished_recving = gate.release(
+                finished_recving,
+                immediate=finished_req_ids | self._failed_fawa_loads,
             )
         finished_dumps = finished_req_ids & self._async_dump_req_ids
         self._drain_best_effort_dump_tasks(finished_dumps)
@@ -3078,6 +3086,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
     def shutdown(self) -> None:
         if self._pending_fawa_loads:
             self._poll_pending_fawa_loads(wait_all=True)
+        gate = getattr(self, "_dp_load_release_gate", None)
+        if gate is not None:
+            gate.clear()
         self._release_bound_async_load_event()
 
 
