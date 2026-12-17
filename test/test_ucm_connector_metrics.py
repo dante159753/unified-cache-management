@@ -1788,7 +1788,8 @@ def _decode_step(connector, new_block_ids=None):
         preempted_req_ids=None,
     )
     metadata = connector.build_connector_meta(scheduler_output)
-    return metadata.request_meta["req"].dump_block_ids
+    dispatch = metadata.request_meta.get("req")
+    return ([], []) if dispatch is None else dispatch.dump_block_ids
 
 
 @pytest.mark.parametrize("use_decode_offload", [True, False])
@@ -1933,9 +1934,7 @@ def test_cp_connector_decode_offload_dcp_incremental_hashes_and_worker_dedup(
     )
     assert len(full_hashes) == 4
     if not use_decode_offload:
-        assert all(
-            meta.request_meta["req"].dump_block_ids == ([], []) for meta in decode_metas
-        )
+        assert all("req" not in meta.request_meta for meta in decode_metas)
         return
 
     assert scheduler.requests_meta["req"].ucm_block_ids == full_hashes
@@ -1943,7 +1942,7 @@ def test_cp_connector_decode_offload_dcp_incremental_hashes_and_worker_dedup(
     assert dump_meta.request_meta["req"].dump_block_ids == (full_hashes[2:4], [11])
     for step, meta in enumerate(decode_metas):
         if step != 8:
-            assert meta.request_meta["req"].dump_block_ids == ([], [])
+            assert "req" not in meta.request_meta
 
     # Worker side: TP=4, PCP=1, DCP=2, MLA=True -> 2 DCP shards, each owned by
     # exactly 1 of its 2 TP replicas; non-owner ranks skip wait_for_save backfill.
@@ -2139,8 +2138,8 @@ def test_decode_offload_syncs_token_processed_after_mtp_rejection():
             finished_req_ids=set(),
             preempted_req_ids=None,
         )
-    ).request_meta["req"]
-    assert step1.dump_block_ids == ([], [])
+    )
+    assert "req" not in step1.request_meta
     assert connector.requests_meta["req"].token_processed == 15
 
     # Next step starts from rolled-back num_computed_tokens=13 with 2 tokens (13..14).
@@ -2161,8 +2160,8 @@ def test_decode_offload_syncs_token_processed_after_mtp_rejection():
             finished_req_ids=set(),
             preempted_req_ids=None,
         )
-    ).request_meta["req"]
-    assert step2.dump_block_ids == ([], [])
+    )
+    assert "req" not in step2.request_meta
     assert connector.requests_meta["req"].token_processed == 15
 
     # Once real computed_tokens reaches 15 and computes token 15, block 0 dumps.

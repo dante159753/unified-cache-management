@@ -568,8 +568,7 @@ def test_homogeneous_pd_mla_and_gqa_decode_offload_hits_on_prefill(
                 preempted_req_ids=set(),
             )
         )
-        assert d_meta_0.request_meta["req-t1"].load_block_ids == ([], [])
-        assert d_meta_0.request_meta["req-t1"].dump_block_ids == ([], [])
+        assert "req-t1" not in d_meta_0.request_meta
 
         # Decode generates tokens 6..11 (completing block 1 [4..7] during decode
         # and block 2 [8..11] on request_finished).
