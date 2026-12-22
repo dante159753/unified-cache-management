@@ -1904,12 +1904,28 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         wa_hbm_hit_block_num = num_computed_tokens // self.hash_block_size
         wa_computed_tokens = wa_hbm_hit_block_num * self.hash_block_size
 
+        def _log_hit(
+            external_hit_tokens: int,
+            load_blocks: int,
+            dump_blocks: int,
+        ) -> None:
+            logger.info(
+                f"FAWA request_id: {request.request_id}, "
+                f"total tokens: {request.num_tokens}, "
+                f"hit hbm tokens: {num_computed_tokens}, "
+                f"hit external tokens: {external_hit_tokens}, "
+                f"load blocks: {load_blocks}, "
+                f"dump blocks: {dump_blocks}, "
+            )
+
         if request.num_tokens <= self.persist_token_threshold:
+            _log_hit(0, 0, 0)
             return 0, False
         skip_external_load = request.num_tokens <= (
             wa_computed_tokens + self.load_tokens_threshold
         )
         if skip_external_load and wa_hbm_hit_block_num <= 0:
+            _log_hit(0, 0, 0)
             return 0, False
 
         assert self.request_block_hasher is not None
@@ -1926,6 +1942,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         # cache hit and should remain hot in both FAWA backing stores.
         if skip_external_load:
             self._prefetch_hit_key_hotness(fa_hbm_hit_keys, fa_hbm_hit_keys)
+            _log_hit(0, 0, 0)
             return 0, False
 
         # A full prompt hit must leave its final complete hash block for the
@@ -1942,6 +1959,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         external_keys = canonical_hashes[wa_hbm_hit_block_num:eligible_block_count]
         if not external_keys:
             self._prefetch_hit_key_hotness(fa_hbm_hit_keys, fa_hbm_hit_keys)
+            _log_hit(0, 0, 0)
             return 0, False
 
         external_hit_blocks = 0
@@ -1988,13 +2006,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             num_token_ids=request.num_tokens,
             token_processed=num_total_hit_tokens,
         )
-        logger.info_once(
-            f"FAWA request_id: {request.request_id}, "
-            f"total tokens: {request.num_tokens}, "
-            f"hit hbm tokens: {num_computed_tokens}, "
-            f"hit external tokens: {external_hit_tokens}, "
-            f"load blocks: {total_hit_block_num - wa_hbm_hit_block_num}, "
-            f"dump blocks: {len(canonical_hashes) - total_hit_block_num}, "
+        _log_hit(
+            external_hit_tokens,
+            total_hit_block_num - wa_hbm_hit_block_num,
+            len(canonical_hashes) - total_hit_block_num,
         )
         return external_hit_tokens, external_hit_tokens > 0
 
