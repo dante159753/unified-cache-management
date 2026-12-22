@@ -292,7 +292,10 @@ class RankConsistencyManager:
     def has_pending_updates(self) -> bool:
         """Return whether this worker has consistency events waiting for the scheduler."""
         return self.enabled and bool(
-            self._missing_reqs or self._missing_blocks or self._dump_succeeded_blocks
+            self._missing_reqs
+            or self._missing_blocks
+            or self._dump_succeeded_blocks
+            or self._dump_failed_blocks
         )
 
     def update_worker_meta(self, worker_meta: Any) -> None:

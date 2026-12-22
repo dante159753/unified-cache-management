@@ -8,7 +8,7 @@ import re
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import wraps
@@ -2638,8 +2638,13 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 prompt_tokens = getattr(
                     request, "num_prompt_tokens", len(request.all_token_ids)
                 )
+                lookahead = getattr(
+                    getattr(self, "request_hasher", None),
+                    "num_hash_lookahead_tokens",
+                    0,
+                )
                 prompt_full_blocks = min(
-                    prompt_tokens // self.block_size,
+                    max(0, prompt_tokens - lookahead) // self.block_size,
                     len(ucm_block_ids) // self.cp_world_size,
                 )
                 next_dump_block = prompt_full_blocks
@@ -2674,6 +2679,7 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 repair.hbm_hit_block_num = hbm_hit_block_num
                 repair.total_hit_block_num = hbm_hit_block_num
                 repair.token_processed = num_computed_tokens
+                repair.next_dump_block = hbm_hit_block_num
                 # Re-admission supplies a full block table. Old IDs may be reused.
                 repair.vllm_block_ids = []
             return 0, False
@@ -3561,8 +3567,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
 
     def has_pending_push_work(self) -> bool:
         """Keep the engine stepping until every pinned or final dump is released."""
-        return bool(self._pinned_dump_batches) or bool(
-            getattr(self, "_pending_final_dump_dispatches", None)
+        return (
+            bool(self._pinned_dump_batches)
+            or bool(getattr(self, "_delay_free_req_ids", None))
+            or bool(getattr(self, "_pending_final_dump_dispatches", None))
         )
 
     def has_pending_block_frees(self) -> bool:
@@ -3592,8 +3600,11 @@ class UCMDirectConnector(KVConnectorBase_V1):
         pinned_blocks: list["KVCacheBlock"] = []
         seen: set[int] = set()
         for block in pre_pinned_blocks:
-            if block.is_null or block.block_id in seen:
+            if block.is_null:
                 continue
+            # Each pre-pinned entry owns a separate touch() refcount, so keep
+            # duplicates in pinned_blocks for 1:1 free_blocks() pairing while
+            # recording block_id in seen so block_ids does not touch it again.
             seen.add(block.block_id)
             pinned_blocks.append(block)
         for block_id in block_ids:
@@ -3769,6 +3780,13 @@ class UCMDirectConnector(KVConnectorBase_V1):
         )
         has_rc_updates = (
             self._rank_consistency.has_pending_updates()
+            or (
+                self._rank_consistency.enabled
+                and (
+                    bool(getattr(self, "_dump_batches", None))
+                    or bool(getattr(self, "_pending_dump_tasks", None))
+                )
+            )
             if hasattr(self._rank_consistency, "has_pending_updates")
             else self._rank_consistency.enabled
         )
@@ -3838,7 +3856,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 )
             self._bypassed_layers = set(unhealthy_layers)
         self._rank_consistency.apply_worker_meta(meta)
+        async_dump_req_ids = getattr(self, "_async_dump_req_ids", None)
         for req_id in meta.load_failed_reqs:
+            if async_dump_req_ids is not None and getattr(self, "use_layerwise", False):
+                async_dump_req_ids.discard(req_id)
             req_meta = self.requests_meta.get(req_id)
             if req_id in meta.missing_reqs and req_meta is not None:
                 # for block missing, try to fall back to recompute and continue dump to fix it
@@ -3923,14 +3944,10 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 end_idx = min(
                     safe_tokens // self.block_size,
                     len(ucm_block_ids) // self.cp_world_size,
+                    len(block_ids),
                 )
                 if end_idx > start_idx:
-                    source_blocks = (
-                        block_ids
-                        if len(block_ids) >= end_idx
-                        else req_meta.vllm_block_ids
-                    )
-                    dump_vllm_block_ids = list(source_blocks[start_idx:end_idx])
+                    dump_vllm_block_ids = list(block_ids[start_idx:end_idx])
                     if len(dump_vllm_block_ids) == end_idx - start_idx:
                         dump_ucm_block_ids = ucm_block_ids[
                             start_idx
@@ -5408,11 +5425,16 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         ):
             self.save_kv_layer = _noop_save_kv_layer  # type: ignore[method-assign]
 
-        if type(self.connector) in (
-            UCMDirectConnector,
-            UCMLayerWiseConnector,
-            UCMCPConnector,
-            UCMFAWAConnector,
+        if (
+            getattr(self.connector, "_is_kv_consumer", False)
+            and getattr(self.connector, "use_decode_offload", False)
+            and type(self.connector)
+            in (
+                UCMDirectConnector,
+                UCMLayerWiseConnector,
+                UCMCPConnector,
+                UCMFAWAConnector,
+            )
         ):
             validate_pd_peer_topology(vllm_config, self.connector._pd_role)
 

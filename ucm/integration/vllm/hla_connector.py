@@ -3107,6 +3107,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             f"hit external: {external_hit_block_num}"
         )
 
+        prev_meta = self.requests_meta.get(request.request_id)
+        if prev_meta is not None:
+            self._release_deferred_state_checkpoints(prev_meta)
+
         self.requests_meta[request.request_id] = HLARequestMeta(
             ucm_block_ids=primary_block_ids,
             hbm_hit_block_num=hbm_hit_block_num,
@@ -3174,6 +3178,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             0,
             tuple([] for _ in block_ids),
             need_load=True,
+            need_dump=False,
             request_id=request.request_id,
         )
         dispatch.load_async = True
@@ -3363,6 +3368,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         new_tokens: int,
         new_vllm_block_ids_per_group: tuple[list[int], ...],
         need_load: bool = True,
+        need_dump: bool = True,
         request_id: str = "",
         incoming_block_ids_are_full: bool = False,
         use_boundary_state_offloads: bool = False,
@@ -3465,7 +3471,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         else:
             load_full_attn_count = 0
 
-        if self.use_decode_offload and req_meta.request is not None:
+        if not need_dump:
+            dump_full_attn_count = 0
+        elif self.use_decode_offload and req_meta.request is not None:
             request = req_meta.request
             total_req_tokens = len(request.all_token_ids)
             if any(
@@ -3509,6 +3517,7 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 end_blk = min(
                     new_processed // group.block_size,
                     len(req_meta.group_ucm_block_ids[gid]),
+                    len(req_meta.group_vllm_block_ids[gid]),
                 )
                 if start_blk >= end_blk:
                     continue
@@ -3802,7 +3811,9 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 new_block_ids,
                 resumed_from_preemption and request_id not in self._async_load_req_ids,
                 request_id=request_id,
-                incoming_block_ids_are_full=resumed_from_preemption,
+                incoming_block_ids_are_full=(
+                    resumed_from_preemption and raw_new_block_ids is not None
+                ),
                 use_boundary_state_offloads=use_boundary_state_offloads,
                 computed_tokens=computed,
                 defer_decode_state=defer_decode_state,
@@ -3829,11 +3840,18 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
             pending_final.clear()
 
         finished_req_ids = scheduler_output.finished_req_ids
+        delay_free_req_ids = getattr(self, "_delay_free_req_ids", ())
         for request_id, offloads in (boundary_offloads or {}).items():
             req_meta = self.requests_meta.get(request_id)
             if req_meta is None:
                 continue
             is_finished = request_id in finished_req_ids
+            if (
+                is_finished
+                and request_id not in final_req_ids
+                and request_id not in delay_free_req_ids
+            ):
+                continue
             # Multiple offers for one prefix share a Store key. Use the last
             # snapshot and preserve the full-attention prefix of the dump list.
             checkpoints = {
@@ -3847,6 +3865,12 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                 # and the engine offers both through boundary_state_offloads.
                 if not group.is_state_hash or (
                     not self.use_decode_offload and boundary > req_meta.num_token_ids
+                ):
+                    continue
+                if (
+                    boundary > req_meta.num_token_ids
+                    and lcm_block_size > 0
+                    and boundary % lcm_block_size != 0
                 ):
                     continue
                 if (
@@ -4821,8 +4845,13 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
     def get_finished(
         self, finished_req_ids: set[str]
     ) -> tuple[set[str] | None, set[str] | None]:
+        meta_pending_save = (
+            not getattr(self, "_wait_for_save_called", True)
+            and getattr(self, "_connector_metadata", None) is not None
+        )
         if (
             not finished_req_ids
+            and not meta_pending_save
             and not getattr(self, "_pending_hla_loads", None)
             and not getattr(self, "_finished_async_load_req_ids", None)
             and not getattr(self, "_failed_hla_loads", None)
@@ -4832,16 +4861,17 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
         ):
             self._dump_batches_reaped_this_step = False
             return None, None
-        if (
-            getattr(self, "use_decode_offload", False)
-            and not getattr(self, "_wait_for_save_called", True)
-            and getattr(self, "_connector_metadata", None) is not None
-            and finished_req_ids
-        ):
+        if meta_pending_save:
             metadata = self._get_connector_metadata()
-            if isinstance(metadata, UCMConnectorMetadata) and any(
-                req_id in finished_req_ids and len(req.dump_block_ids[0]) > 0
-                for req_id, req in metadata.request_meta.items()
+            if isinstance(metadata, UCMConnectorMetadata) and (
+                metadata.dump_batch_id is not None
+                or (
+                    finished_req_ids
+                    and any(
+                        req_id in finished_req_ids and len(req.dump_block_ids[0]) > 0
+                        for req_id, req in metadata.request_meta.items()
+                    )
+                )
             ):
                 self.wait_for_save()
 
@@ -5073,11 +5103,10 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
 
                 state_boundary = req_meta.pending_state_boundary
                 dumped_state_gids: set[int] = set()
-                if (
-                    state_boundary > 0
-                    and state_boundary == safe_tokens
-                    and not getattr(self, "_use_boundary_state_offloads", False)
-                ):
+                use_boundary_offloads = getattr(
+                    self, "_use_boundary_state_offloads", False
+                )
+                if state_boundary > 0 and state_boundary == safe_tokens:
                     primary = self.group_manager.full_attn_groups[0]
                     hashed_tokens = (
                         len(req_meta.group_ucm_block_ids[primary.group_id])
@@ -5086,6 +5115,8 @@ class UCMHybridLinearAttentionConnector(UCMDirectConnector, SupportsHMA):
                     if hashed_tokens >= state_boundary:
                         for gid, group in enumerate(groups_by_id):
                             if not group.is_state_hash:
+                                continue
+                            if use_boundary_offloads and group.is_mamba_align:
                                 continue
                             if gid < len(block_ids) and len(block_ids[gid]) > len(
                                 req_meta.group_vllm_block_ids[gid]
@@ -5857,6 +5888,10 @@ class UCMHybridLinearAttentionLayerWiseConnector(UCMHybridLinearAttentionConnect
         use_shared_event = (
             len(pending_layers) > 1 and getattr(self, "device", None) is not None
         )
+        if use_shared_event:
+            ensure_plan = getattr(self, "_ensure_dump_plan", None)
+            if ensure_plan is not None and not ensure_plan()[0]:
+                return
         shared_event = self._get_event_handle() if use_shared_event else 0
         if use_shared_event:
             self._shared_dump_event_handle = shared_event

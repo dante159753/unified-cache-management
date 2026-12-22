@@ -2142,8 +2142,13 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 )
                 return 0, False
             prompt_tokens = getattr(request, "num_prompt_tokens", request.num_tokens)
+            lookahead = getattr(
+                getattr(self, "request_hasher", None),
+                "num_hash_lookahead_tokens",
+                0,
+            )
             prompt_full_blocks = min(
-                prompt_tokens // self.hash_block_size,
+                max(0, prompt_tokens - lookahead) // self.hash_block_size,
                 len(canonical_hashes),
             )
             next_dump_block = prompt_full_blocks
@@ -2324,6 +2329,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     req_meta.hbm_hit_block_num * self.hash_block_size
                 )
                 req_meta.next_dump_block = req_meta.hbm_hit_block_num
+                req_meta.last_wa_dump_block = req_meta.hbm_hit_block_num
             return
         block_ids = tuple(list(group) for group in blocks.get_block_ids())
         if len(block_ids) != len(self.group_metas):
@@ -3461,8 +3467,13 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         finished_req_ids: set[str],
     ) -> tuple[set[str] | None, set[str] | None]:
         # Worker side method
+        meta_pending_save = (
+            not getattr(self, "_wait_for_save_called", True)
+            and getattr(self, "_connector_metadata", None) is not None
+        )
         if (
             not finished_req_ids
+            and not meta_pending_save
             and not getattr(self, "_pending_fawa_loads", None)
             and not getattr(self, "_finished_async_load_req_ids", None)
             and not getattr(self, "_failed_fawa_loads", None)
@@ -3472,16 +3483,17 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         ):
             self._dump_batches_reaped_this_step = False
             return None, None
-        if (
-            getattr(self, "use_decode_offload", False)
-            and not getattr(self, "_wait_for_save_called", True)
-            and getattr(self, "_connector_metadata", None) is not None
-            and finished_req_ids
-        ):
+        if meta_pending_save:
             metadata = self._get_connector_metadata()
-            if isinstance(metadata, UCMFAWAConnectorMetadata) and any(
-                req_id in finished_req_ids and req.dump_keys
-                for req_id, req in metadata.request_meta.items()
+            if isinstance(metadata, UCMFAWAConnectorMetadata) and (
+                metadata.dump_batch_id is not None
+                or (
+                    finished_req_ids
+                    and any(
+                        req_id in finished_req_ids and req.dump_keys
+                        for req_id, req in metadata.request_meta.items()
+                    )
+                )
             ):
                 self.wait_for_save()
 
