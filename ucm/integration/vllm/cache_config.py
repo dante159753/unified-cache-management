@@ -71,6 +71,18 @@ def cache_rank_count(parallel: Any) -> int:
     return count
 
 
+def worker_cache_capacity_bytes(config: dict[str, Any]) -> int:
+    """Return this worker's configured Cache partition capacity in bytes."""
+    pipeline = str(config.get("store_pipeline") or "Cache")
+    if "Cache" not in pipeline.split("|"):
+        return 0
+    capacity_gb = int(config.get("cache_buffer_capacity_gb") or 0)
+    local_ranks = int(config.get("local_rank_size") or 0)
+    if capacity_gb <= 0 or local_ranks <= 0:
+        return 0
+    return (capacity_gb * (1 << 30)) // local_ranks
+
+
 def configure_cache_numa(
     config: dict[str, Any], device: Any, device_id: int, parallel: Any, local_rank: int
 ) -> None:

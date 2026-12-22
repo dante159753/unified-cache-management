@@ -47,6 +47,7 @@ from ucm.integration.vllm.cache_config import (
     cache_rank_count,
     configure_cache_capacity,
     configure_cache_numa,
+    worker_cache_capacity_bytes,
 )
 from ucm.integration.vllm.device import (
     create_device,
@@ -1834,6 +1835,18 @@ class UCMDirectConnector(KVConnectorBase_V1):
     def _get_world_size(self) -> int:
         return cache_rank_count(self._vllm_config.parallel_config)
 
+    def _record_cache_capacity(self, store_label: str, config: dict[str, Any]) -> None:
+        if self._role != KVConnectorRole.WORKER:
+            return
+        capacity_by_store = getattr(self, "_cache_capacity_bytes_by_store", None)
+        if capacity_by_store is None:
+            capacity_by_store = self._cache_capacity_bytes_by_store = {}
+        capacity_bytes = worker_cache_capacity_bytes(config)
+        if capacity_bytes > 0:
+            capacity_by_store[store_label] = capacity_bytes
+        else:
+            capacity_by_store.pop(store_label, None)
+
     def _configure_numa_placement(self, config: dict[str, Any]) -> None:
         if self._role == KVConnectorRole.WORKER:
             configure_cache_numa(
@@ -1969,7 +1982,9 @@ class UCMDirectConnector(KVConnectorBase_V1):
                 "layer_count": layer_count,
             }
         logger.info(f"create {name} with config: {config}")
-        return UcmConnectorFactoryV1.create_connector(name, config, module_path)
+        store = UcmConnectorFactoryV1.create_connector(name, config, module_path)
+        self._record_cache_capacity("KV", config)
+        return store
 
     @property
     def _dp_rank(self) -> int:
@@ -4284,6 +4299,16 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         counter_stats, gauge_stats, histogram_stats = (
             self._metrics_dispatcher.get_stats_and_clear(VLLM_CONNECTOR_CONSUMER)
         )
+        if isinstance(self._worker_rank, int):
+            capacity_by_store = getattr(
+                self.connector, "_cache_capacity_bytes_by_store", None
+            )
+            if capacity_by_store:
+                total_capacity_bytes = sum(capacity_by_store.values())
+                if total_capacity_bytes > 0:
+                    gauge_stats.setdefault(
+                        "cache_store_capacity_bytes", float(total_capacity_bytes)
+                    )
         stats = UCMConnectorStats.from_ucm_snapshot(
             counter_stats,
             gauge_stats,
