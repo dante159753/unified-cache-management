@@ -76,6 +76,7 @@ def _load_hma_methods(names):
             "_is_ascend_v41_shared_pool",
             "_v41_whole_page_sizes",
             "_ascend_v41_whole_page_sizes",
+            "_ascend_v41_live_page_sizes",
             "select_transfer_views",
             "FAWALoadTask",
             "FAWAPendingLoad",
@@ -766,6 +767,332 @@ class UCMV41CompatibilityTest(unittest.TestCase):
                 },
             )
 
+    def test_ascend_v41_trims_fa_page_padding_and_preserves_stride(self):
+        """A5 V4.1 FA slots pack KV+indexer(+folded) before ~70% SWA padding."""
+        ns = types.SimpleNamespace
+        block_stride = 69632
+        kv_bytes, idx_k_bytes, idx_scale_bytes, folded_bytes = 10240, 2048, 128, 8704
+        idx_bytes = idx_k_bytes + idx_scale_bytes  # 2176
+
+        class ByteTensor:
+            dtype = "uint8"
+
+            def __init__(self, shape, page_stride, storage, offset=0):
+                self.shape = shape
+                self._page_stride = page_stride
+                self.storage = storage
+                self.offset = offset
+
+            def dim(self):
+                return len(self.shape)
+
+            def __getitem__(self, _):
+                return self
+
+            def data_ptr(self):
+                return ctypes.addressof(self.storage) + self.offset
+
+            def element_size(self):
+                return 1
+
+            def stride(self, index=None):
+                row_stride = self.shape[2] * self.shape[3]
+                strides = (self._page_stride, row_stride, self.shape[3], 1)
+                return strides if index is None else strides[index]
+
+        tree = ast.parse(HMA_PATH.read_text(encoding="utf-8"))
+        layout_node = next(
+            n for n in tree.body if getattr(n, "name", None) == "KVCacheGroupLayout"
+        )
+        hash_ns = _load_hash_helpers()
+        suffix_node = next(
+            n
+            for n in tree.body
+            if getattr(n, "name", None) == "_ascend_fawa_hash_suffix"
+        )
+        exec(
+            compile(
+                ast.Module(body=[suffix_node], type_ignores=[]), str(HMA_PATH), "exec"
+            ),
+            hash_ns,
+        )
+
+        for shared_pool in (False, True):
+            with self.subTest(shared_pool=shared_pool):
+                methods, worker = self._ascend_v41_connector()
+                self._enable_ascend_bounded_replay(worker)
+                cfg = worker._kv_cache_config
+                fa_group = cfg.kv_cache_groups[0]
+                fa_specs = fa_group.kv_cache_spec.kv_cache_specs
+                # Layer 0 has folded indexer (21120 B live); layer 1 has no folded (12416 B live).
+                folded_name = "model.layers.0.self_attn.indexer.k_cache_folded"
+                fa_group.layer_names.append(folded_name)
+                fa_specs[folded_name] = copy.copy(
+                    fa_specs["model.layers.0.self_attn.indexer.k_cache"]
+                )
+                cfg.kv_cache_tensors[0].layers.append(folded_name)
+                for tensor in cfg.kv_cache_tensors:
+                    tensor.block_stride = block_stride
+                for name, spec in fa_specs.items():
+                    if name.endswith(".long_kv_cache"):
+                        spec.real_page_size_bytes = kv_bytes
+                        spec.unpadded_page_size_bytes = kv_bytes
+                        spec.page_size_bytes = kv_bytes
+                    elif name.endswith(".indexer.k_cache"):
+                        spec.real_page_size_bytes = idx_bytes
+                        spec.unpadded_page_size_bytes = idx_bytes
+                        # Mirror group_cache_specs padding the last member up to block_stride.
+                        spec.page_size_bytes = (
+                            idx_bytes
+                            if name.startswith("model.layers.0.")
+                            else block_stride - kv_bytes
+                        )
+                    else:
+                        spec.real_page_size_bytes = folded_bytes
+                        spec.unpadded_page_size_bytes = folded_bytes
+                        spec.page_size_bytes = block_stride - kv_bytes - idx_bytes
+                if shared_pool:
+                    num_blocks = 3
+                    cfg.num_blocks = num_blocks
+                    backing_size = num_blocks * 2 * block_stride
+                    descriptors = []
+                    slot_offset = 0
+                    for legacy in cfg.kv_cache_tensors:
+                        comp_offset = 0
+                        for name in legacy.layers:
+                            is_fa = name in fa_specs
+                            descriptors.append(
+                                ns(
+                                    size=backing_size,
+                                    layers=[name],
+                                    offset=slot_offset + (comp_offset if is_fa else 0),
+                                    layer_stride=num_blocks * block_stride,
+                                    block_stride=block_stride,
+                                )
+                            )
+                            if is_fa:
+                                comp_offset += fa_specs[name].real_page_size_bytes
+                        slot_offset += num_blocks * block_stride
+                    cfg.kv_cache_tensors = descriptors
+                    placements = {d.layers[0]: d for d in descriptors}
+                else:
+                    placements = {}
+
+                # Scheduler flattens UniformTypeKVCacheSpecs; hashes must still match.
+                scheduler = copy.deepcopy(worker)
+                for group in scheduler._kv_cache_config.kv_cache_groups:
+                    nested = getattr(group.kv_cache_spec, "kv_cache_specs", None)
+                    if nested:
+                        group.kv_cache_spec = next(iter(nested.values()))
+
+                methods["_init_group_metas"](worker)
+                methods["_init_group_metas"](scheduler)
+                owner0 = "model.layers.0.self_attn.long_kv_cache"
+                owner1 = "model.layers.1.self_attn.long_kv_cache"
+                expected_payload0 = kv_bytes + idx_bytes + folded_bytes  # 21120
+                expected_payload1 = kv_bytes + idx_bytes  # 12416
+
+                self.assertEqual(
+                    worker.whole_page_sizes,
+                    {owner0: block_stride, owner1: block_stride},
+                )
+                self.assertEqual(worker.whole_page_sizes, scheduler.whole_page_sizes)
+                self.assertEqual(
+                    worker.whole_page_payload_sizes,
+                    {owner0: expected_payload0, owner1: expected_payload1},
+                )
+                self.assertEqual(
+                    scheduler.whole_page_payload_sizes, scheduler.whole_page_sizes
+                )
+                self.assertEqual(
+                    worker.file_size["FA"],
+                    ((expected_payload0 + expected_payload1 + 4095) // 4096) * 4096,
+                )
+
+                # Verify Worker and Scheduler produce identical hash metadata & seed.
+                vllm_cfg = _hash_config((1, 2), block_size=128)
+                for group in (
+                    worker._kv_cache_config.kv_cache_groups[0],
+                    scheduler._kv_cache_config.kv_cache_groups[0],
+                ):
+                    spec = group.kv_cache_spec
+                    specs = (
+                        spec.kv_cache_specs.values()
+                        if hasattr(spec, "kv_cache_specs")
+                        else (spec,)
+                    )
+                    for s in specs:
+                        s.head_size = 320
+                        s.dtype = "uint8"
+                        s.scale_dim = 0
+                w_meta = hash_ns["_build_v41_hash_meta"](
+                    vllm_cfg, 0, worker._kv_cache_config
+                ) + hash_ns["_ascend_fawa_hash_suffix"](
+                    vllm_cfg,
+                    worker._kv_cache_config,
+                    worker.group_metas,
+                    worker.whole_page_sizes,
+                )
+                s_meta = hash_ns["_build_v41_hash_meta"](
+                    vllm_cfg, 0, scheduler._kv_cache_config
+                ) + hash_ns["_ascend_fawa_hash_suffix"](
+                    vllm_cfg,
+                    scheduler._kv_cache_config,
+                    scheduler.group_metas,
+                    scheduler.whole_page_sizes,
+                )
+                self.assertEqual(w_meta, s_meta)
+                self.assertEqual(
+                    hash_ns["RequestHasher"](w_meta).seed,
+                    hash_ns["RequestHasher"](s_meta).seed,
+                )
+
+                # Register real-layout KV tensors (owner + indexer K/scale + folded).
+                namespace = dict(
+                    methods,
+                    torch=ns(Tensor=ByteTensor),
+                    Sequence=Sequence,
+                    Tuple=tuple,
+                    extract_layer_index=lambda name: int(name.split(".")[2]),
+                )
+                exec(
+                    compile(
+                        ast.fix_missing_locations(
+                            ast.Module(body=[layout_node], type_ignores=[])
+                        ),
+                        str(HMA_PATH),
+                        "exec",
+                    ),
+                    namespace,
+                )
+                register = _load_hma_methods({"register_kv_caches"})
+                register.update(namespace)
+                register["create_device"] = lambda: object()
+                register["_use_ucm_connector_cpu_affinity"] = lambda: False
+                worker.group_layouts = {}
+                worker._create_fa_store = lambda *_: None
+                worker._create_wa_store = lambda *_: None
+
+                backing = (
+                    (ctypes.c_ubyte * cfg.kv_cache_tensors[0].size)()
+                    if shared_pool
+                    else None
+                )
+                storages = {
+                    owner0: (
+                        backing
+                        if shared_pool
+                        else (ctypes.c_ubyte * (3 * block_stride))()
+                    ),
+                    owner1: (
+                        backing
+                        if shared_pool
+                        else (ctypes.c_ubyte * (3 * block_stride))()
+                    ),
+                }
+                base_off0 = placements[owner0].offset if shared_pool else 0
+                base_off1 = placements[owner1].offset if shared_pool else 0
+                caches = {
+                    name: None
+                    for group in cfg.kv_cache_groups
+                    for name in group.layer_names
+                }
+                caches[owner0] = ByteTensor(
+                    (3, 32, 1, 320), block_stride, storages[owner0], base_off0
+                )
+                caches["model.layers.0.self_attn.indexer.k_cache"] = (
+                    ByteTensor(
+                        (3, 32, 1, 64),
+                        block_stride,
+                        storages[owner0],
+                        base_off0 + kv_bytes,
+                    ),
+                    ByteTensor(
+                        (3, 32, 1, 4),
+                        block_stride,
+                        storages[owner0],
+                        base_off0 + kv_bytes + idx_k_bytes,
+                    ),
+                )
+                caches[folded_name] = ByteTensor(
+                    (3, 16, 1, 544),
+                    block_stride,
+                    storages[owner0],
+                    base_off0 + kv_bytes + idx_bytes,
+                )
+                caches[owner1] = ByteTensor(
+                    (3, 32, 1, 320), block_stride, storages[owner1], base_off1
+                )
+                caches["model.layers.1.self_attn.indexer.k_cache"] = (
+                    ByteTensor(
+                        (3, 32, 1, 64),
+                        block_stride,
+                        storages[owner1],
+                        base_off1 + kv_bytes,
+                    ),
+                    ByteTensor(
+                        (3, 32, 1, 4),
+                        block_stride,
+                        storages[owner1],
+                        base_off1 + kv_bytes + idx_k_bytes,
+                    ),
+                )
+
+                register["register_kv_caches"](worker, caches)
+                layout = worker.group_layouts[0]
+                self.assertEqual(
+                    layout.segment_tensor_size_list(128, 128),
+                    [expected_payload0, expected_payload1],
+                )
+                self.assertEqual(
+                    layout.block_strides.tolist(), [block_stride, block_stride]
+                )
+
+                # Roundtrip block 1 -> block 2 and verify trailing padding is untouched.
+                np = __import__("numpy")
+                src = layout.extract_addrs(np.array([1]))
+                dst = layout.extract_addrs(np.array([2]))
+                for col, payload in enumerate((expected_payload0, expected_payload1)):
+                    pad_len = block_stride - payload
+                    live_pattern = bytes(
+                        ((i + col * 13) % 251) + 1 for i in range(payload)
+                    )
+                    ctypes.memmove(int(src[0, col]), live_pattern, payload)
+                    ctypes.memset(int(src[0, col]) + payload, 0x55, pad_len)
+                    ctypes.memset(int(dst[0, col]) + payload, 0xAA, pad_len)
+                    saved = ctypes.string_at(int(src[0, col]), payload)
+                    ctypes.memmove(int(dst[0, col]), saved, payload)
+                    self.assertEqual(
+                        ctypes.string_at(int(dst[0, col]), payload), live_pattern
+                    )
+                    self.assertEqual(
+                        ctypes.string_at(int(dst[0, col]) + payload, pad_len),
+                        bytes([0xAA]) * pad_len,
+                    )
+
+                # Fail closed if a sibling view extends beyond payload_bytes.
+                bad_caches = dict(caches)
+                bad_caches[folded_name] = ByteTensor(
+                    (3, 16, 1, 544),
+                    block_stride,
+                    storages[owner0],
+                    base_off0 + kv_bytes + idx_bytes + 64,
+                )
+                with self.assertRaisesRegex(ValueError, "exceeds owner"):
+                    register["register_kv_caches"](worker, bad_caches)
+
+                # Fail closed if live payload exceeds physical block_stride or overlaps.
+                fa_specs[owner1].real_page_size_bytes = block_stride
+                expected_err = "overlaps" if shared_pool else "exceeds block_stride"
+                with self.assertRaisesRegex(ValueError, expected_err):
+                    methods["_ascend_v41_live_page_sizes"](cfg, worker.whole_page_sizes)
+                fa_specs[owner1].real_page_size_bytes = kv_bytes
+                fa_specs[
+                    "model.layers.1.self_attn.indexer.k_cache"
+                ].real_page_size_bytes = block_stride
+                with self.assertRaisesRegex(ValueError, "exceeds block_stride"):
+                    methods["_ascend_v41_live_page_sizes"](cfg, worker.whole_page_sizes)
+
     def test_v41_external_load_waits_for_compute_before_submitting_copies(self):
         methods = _load_hma_methods(["start_load_kv"])
         methods["UCMFAWAConnectorMetadata"] = types.SimpleNamespace
@@ -1079,7 +1406,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
         explicit = hasher(ascend._vllm_config, ascend._kv_cache_config)
         for marker in (
             b"kv_layout=v41_packed_v3",
-            b"ascend_v41_page_transfer=v1",
+            b"ascend_v41_page_transfer=v2",
             b"transfer_layout=v5",
             b"placement=",
         ):
@@ -1174,7 +1501,7 @@ class UCMV41CompatibilityTest(unittest.TestCase):
         )
         group.kv_cache_spec = ascend_spec
         ascend_hasher = hasher(_hash_config(), kv_config)
-        self.assertIn(b"ascend_v41_page_transfer=v1", ascend_hasher.meta_bytes)
+        self.assertIn(b"ascend_v41_page_transfer=v2", ascend_hasher.meta_bytes)
         self.assertNotEqual(worker.meta_bytes, ascend_hasher.meta_bytes)
         group.kv_cache_spec = types.SimpleNamespace(
             block_size=64, kv_cache_specs={"l0": ascend_spec}

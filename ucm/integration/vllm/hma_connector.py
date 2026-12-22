@@ -231,9 +231,9 @@ def _build_v41_hash_meta(
         f":block_size={cache_config.block_size}"
         f":compress_ratios={ratios}"
     )
-    # The Ascend adapter transfers one aliased physical page per
-    # owner, not the CUDA value/scale segments. Never reuse files
-    # written by the old Ascend C4 adapter or a GPU deployment.
+    # The Ascend adapter transfers the contiguous live prefix of each
+    # page-origin owner rather than CUDA value/scale segments or trailing
+    # page-alignment padding. Never reuse files written by earlier layouts.
     is_ascend_v41 = any(
         type(getattr(inner, "source", inner)).__name__.startswith("Ascend")
         and getattr(inner, "model_version", None) == "deepseek_v41"
@@ -244,7 +244,7 @@ def _build_v41_hash_meta(
         ).values()
     )
     if is_ascend_v41:
-        layout_info += ":ascend_v41_page_transfer=v1"
+        layout_info += ":ascend_v41_page_transfer=v2"
     tensors = getattr(kv_cache_config, "kv_cache_tensors", ())
     fa_groups = []
     fa_layer_names: set[str] = set()
@@ -329,6 +329,7 @@ class KVCacheGroupLayout:
         expected_tokens_per_state_by_layer: Optional[dict[str, int]] = None,
         physical_layout_by_layer: Optional[dict[str, tuple[int, int]]] = None,
         whole_page_sizes_by_layer: Optional[dict[str, int]] = None,
+        whole_page_strides_by_layer: Optional[dict[str, int]] = None,
     ) -> None:
         self.kvcaches = dict(sorted(kvcaches.items(), key=self._sort_key))
         self.is_ascend_layout = is_ascend_layout
@@ -357,6 +358,7 @@ class KVCacheGroupLayout:
         )
         self.physical_layout_by_layer = dict(physical_layout_by_layer or {})
         self.whole_page_sizes_by_layer = dict(whole_page_sizes_by_layer or {})
+        self.whole_page_strides_by_layer = dict(whole_page_strides_by_layer or {})
         if standardized_layout and expected_tokens_per_state_by_layer is not None:
             cache_layers = set(self.kvcaches)
             mapped_layers = set(self.expected_tokens_per_state_by_layer)
@@ -445,20 +447,42 @@ class KVCacheGroupLayout:
             if self.is_ascend_layout and self.whole_page_sizes_by_layer:
                 # Ascend V4.1 aliases MLA, indexer and state/window groups on
                 # page-strided allocations. Only the page-origin owner is
-                # registered here; its page includes the indexer's scale plane.
-                page_bytes = self.whole_page_sizes_by_layer[layer_name]
+                # registered here; transfer its contiguous live payload while
+                # stepping blocks by the physical page stride.
+                payload_bytes = self.whole_page_sizes_by_layer[layer_name]
+                stride_bytes = self.whole_page_strides_by_layer.get(
+                    layer_name, payload_bytes
+                )
+                actual_stride = tensor.stride(0) * tensor.element_size()
+                owner_span = (
+                    (
+                        sum(
+                            (dim - 1) * st
+                            for dim, st in zip(tensor.shape[1:], tensor.stride()[1:])
+                        )
+                        + 1
+                    )
+                    * tensor.element_size()
+                    if all(dim > 0 for dim in tensor.shape[1:])
+                    else 0
+                )
                 if (
                     tensor.dim() != 4
-                    or tensor.stride(0) * tensor.element_size() != page_bytes
+                    or actual_stride != stride_bytes
+                    or payload_bytes <= 0
+                    or payload_bytes > actual_stride
+                    or owner_span > payload_bytes
                 ):
                     raise ValueError(
                         f"Ascend V4.1 page stride mismatch for {layer_name}: "
-                        f"shape={tuple(tensor.shape)}, expected={page_bytes}."
+                        f"shape={tuple(tensor.shape)}, payload={payload_bytes}, "
+                        f"owner_span={owner_span}, expected_stride={stride_bytes}, "
+                        f"actual_stride={actual_stride}."
                     )
                 ptrs.append(tensor[0].data_ptr())
-                strides.append(page_bytes)
+                strides.append(actual_stride)
                 tensor_token_strides.append(0)
-                tensor_sizes_per_token.append(page_bytes)
+                tensor_sizes_per_token.append(payload_bytes)
                 tensor_block_sizes.append(1)
                 view_meta.append(
                     (
@@ -825,6 +849,120 @@ def _ascend_v41_whole_page_sizes(kv_cache_config) -> dict[str, int]:
                 f"Missing Ascend V4.1 page descriptors: {sorted(remaining)}"
             )
     return sizes
+
+
+def _ascend_v41_live_page_sizes(
+    kv_cache_config, whole_page_sizes: dict[str, int]
+) -> dict[str, int]:
+    """Compute unpadded contiguous live byte spans for Ascend V4.1 page owners.
+
+    Ascend V4.1 FA slots pack ``long_kv_cache``, ``indexer.k_cache``, and an
+    optional ``indexer.k_cache_folded`` at offset 0 and pad the tail up to
+    ``block_stride`` so SWA aliases can share the same physical slot. Returns
+    the live prefix size per owner when per-layer specs are intact (worker);
+    falls back to ``whole_page_sizes`` when specs are flattened (scheduler) or
+    lack unpadded byte-size attributes.
+    """
+
+    def spec_live_bytes(spec) -> Optional[int]:
+        # Do not read page_size_bytes: V4.1 sets page_size_padded to absorb
+        # trailing page-alignment padding.
+        for attr in ("real_page_size_bytes", "unpadded_page_size_bytes"):
+            val = getattr(spec, attr, None)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return val
+        return None
+
+    payload_sizes = dict(whole_page_sizes)
+    tensors = getattr(kv_cache_config, "kv_cache_tensors", ())
+    shared_pool = _is_ascend_v41_shared_pool(tensors)
+    descriptors = {t.layers[0]: t for t in tensors} if shared_pool else {}
+
+    for group in kv_cache_config.kv_cache_groups:
+        nested = getattr(group.kv_cache_spec, "kv_cache_specs", None)
+        if not nested:
+            continue
+        group_layers = set(group.layer_names)
+        owners = [name for name in group.layer_names if name in whole_page_sizes]
+        if not owners:
+            continue
+        is_swa = any(
+            getattr(nested[name], "sliding_window", None) is not None for name in owners
+        )
+        if is_swa:
+            for owner in owners:
+                live = spec_live_bytes(nested[owner])
+                if live is None:
+                    continue
+                if live > whole_page_sizes[owner]:
+                    raise ValueError(
+                        f"Ascend V4.1 SWA live size exceeds block_stride for {owner}: "
+                        f"live={live}, block_stride={whole_page_sizes[owner]}."
+                    )
+                payload_sizes[owner] = live
+            continue
+
+        if shared_pool:
+            covered: set[str] = set()
+            for owner in owners:
+                owner_desc = descriptors[owner]
+                owner_offset = owner_desc.offset
+                block_stride = whole_page_sizes[owner]
+                members = sorted(
+                    (
+                        name
+                        for name in group.layer_names
+                        if owner_offset
+                        <= descriptors[name].offset
+                        < owner_offset + block_stride
+                    ),
+                    key=lambda name: descriptors[name].offset,
+                )
+                covered.update(members)
+                member_sizes = [spec_live_bytes(nested[m]) for m in members]
+                if any(s is None for s in member_sizes):
+                    continue
+                prev_end = owner_offset
+                for name, size in zip(members, member_sizes):
+                    offset = descriptors[name].offset
+                    if offset < prev_end:
+                        raise ValueError(
+                            f"Ascend V4.1 FA member {name} overlaps earlier "
+                            f"component in {owner} slot: offset={offset}, "
+                            f"prev_end={prev_end}."
+                        )
+                    prev_end = offset + size
+                live = prev_end - owner_offset
+                if live <= 0 or live > block_stride:
+                    raise ValueError(
+                        f"Ascend V4.1 FA live span exceeds block_stride for {owner}: "
+                        f"live={live}, block_stride={block_stride}."
+                    )
+                payload_sizes[owner] = live
+            if covered != group_layers:
+                raise ValueError(
+                    "Ascend V4.1 shared-pool FA layers do not align to owner slots: "
+                    f"uncovered={sorted(group_layers - covered)}."
+                )
+            continue
+
+        for tensor in tensors:
+            members = [name for name in tensor.layers if name in group_layers]
+            if not members:
+                continue
+            owner = next(name for name in members if name in whole_page_sizes)
+            block_stride = whole_page_sizes[owner]
+            member_sizes = [spec_live_bytes(nested[m]) for m in members]
+            if any(s is None for s in member_sizes):
+                continue
+            live = sum(member_sizes)
+            if live <= 0 or live > block_stride:
+                raise ValueError(
+                    f"Ascend V4.1 FA live size exceeds block_stride for {owner}: "
+                    f"live={live}, block_stride={block_stride}."
+                )
+            payload_sizes[owner] = live
+    return payload_sizes
 
 
 def _group_physical_layout_by_layer(
@@ -1380,6 +1518,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 # once. DCP shards the KV cache, so DCP>1 stays rejected.
                 raise ValueError("Ascend V4.1 UCM currently requires PP=DCP=1.")
             self.whole_page_sizes = _ascend_v41_whole_page_sizes(self._kv_cache_config)
+            self.whole_page_payload_sizes = _ascend_v41_live_page_sizes(
+                self._kv_cache_config, self.whole_page_sizes
+            )
             # Ascend already expresses block_size in original tokens. Use a
             # complete logical page, even when the engine hashes finer chunks.
             block_sizes = {
@@ -1419,6 +1560,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 if self.is_v41_layout
                 else {}
             )
+            self.whole_page_payload_sizes = self.whole_page_sizes
         if self.is_v41_layout and not self.is_ascend_v41_layout:
             if resolve_kv_cache_block_sizes is None:
                 raise RuntimeError(
@@ -1646,14 +1788,17 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 raise ValueError(
                     f"FAWA group {group_id} has invalid tail metadata: {meta}"
                 )
-            if getattr(self, "whole_page_sizes", None):
+            page_sizes = getattr(self, "whole_page_payload_sizes", None) or getattr(
+                self, "whole_page_sizes", None
+            )
+            if page_sizes:
                 if segment_tokens != meta.token_block_size:
                     raise ValueError("UCM FAWA cannot store a partial padded page.")
                 payload = sum(
-                    self.whole_page_sizes[name]
+                    page_sizes[name]
                     for name in group.layer_names
                     if not getattr(self, "is_ascend_v41_layout", False)
-                    or name in self.whole_page_sizes
+                    or name in page_sizes
                 )
                 sizes[label] += payload * meta.tail_blocks
                 continue
@@ -1954,6 +2099,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             for raw_tensor in self._kv_cache_config.kv_cache_tensors
             for layer in (getattr(raw_tensor, "layers", None) or ())
         }
+        payload_sizes = (
+            getattr(self, "whole_page_payload_sizes", None) or self.whole_page_sizes
+        )
         for group_id, group_spec in enumerate(self._kv_cache_config.kv_cache_groups):
             if group_id in self.transient_group_ids:
                 continue
@@ -1968,6 +2116,80 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     group_caches[layer_name] = kv_caches[layer_name]
                 else:
                     group_caches[layer_name] = tuple(kv_caches[layer_name])
+            if self.is_ascend_v41_layout:
+                # Verify live sibling views (indexer K/scale and optional folded
+                # indexer) stay inside their owner's contiguous transfer prefix.
+                for layer_name in group_spec.layer_names:
+                    if layer_name in self.whole_page_sizes:
+                        continue
+                    member_cache = kv_caches.get(layer_name)
+                    if member_cache is None:
+                        continue
+                    if layer_name.endswith(".indexer.k_cache"):
+                        owner_name = (
+                            layer_name.removesuffix(".indexer.k_cache")
+                            + ".long_kv_cache"
+                        )
+                    elif layer_name.endswith(".indexer.k_cache_folded"):
+                        owner_name = (
+                            layer_name.removesuffix(".indexer.k_cache_folded")
+                            + ".long_kv_cache"
+                        )
+                    else:
+                        raise ValueError(
+                            f"Unexpected Ascend V4.1 FA member layer: {layer_name}."
+                        )
+                    owner_cache = group_caches.get(owner_name)
+                    if owner_cache is None:
+                        raise ValueError(
+                            f"Missing Ascend V4.1 FA owner {owner_name} for {layer_name}."
+                        )
+                    owner_tensor = (
+                        owner_cache
+                        if isinstance(owner_cache, torch.Tensor)
+                        else owner_cache[0]
+                    )
+                    owner_ptr = owner_tensor[0].data_ptr()
+                    payload_bytes = payload_sizes[owner_name]
+                    stride_bytes = self.whole_page_sizes[owner_name]
+                    member_tensors = (
+                        (member_cache,)
+                        if isinstance(member_cache, torch.Tensor)
+                        else member_cache
+                    )
+                    for member_tensor in member_tensors:
+                        member_stride = (
+                            member_tensor.stride(0) * member_tensor.element_size()
+                        )
+                        member_ptr = member_tensor[0].data_ptr()
+                        member_span = (
+                            (
+                                sum(
+                                    (dim - 1) * st
+                                    for dim, st in zip(
+                                        member_tensor.shape[1:],
+                                        member_tensor.stride()[1:],
+                                    )
+                                )
+                                + 1
+                            )
+                            * member_tensor.element_size()
+                            if all(dim > 0 for dim in member_tensor.shape[1:])
+                            else 0
+                        )
+                        if (
+                            member_stride != stride_bytes
+                            or member_ptr < owner_ptr
+                            or (member_ptr - owner_ptr) + member_span > payload_bytes
+                        ):
+                            raise ValueError(
+                                f"Ascend V4.1 member {layer_name} exceeds owner "
+                                f"{owner_name} transfer payload: "
+                                f"offset={member_ptr - owner_ptr}, "
+                                f"span={member_span}, payload={payload_bytes}, "
+                                f"stride={member_stride}, "
+                                f"expected_stride={stride_bytes}."
+                            )
             # Ascend DSV4 keeps native [B, N, H, C] views (including separate
             # indexer value/scale views), even with descriptor.layers present.
             # GPU unified views use the standardized [B, H, N, C] path below.
@@ -1996,6 +2218,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     else None
                 ),
                 whole_page_sizes_by_layer=(
+                    {name: payload_sizes[name] for name in group_caches}
+                    if payload_sizes
+                    else None
+                ),
+                whole_page_strides_by_layer=(
                     {name: self.whole_page_sizes[name] for name in group_caches}
                     if self.whole_page_sizes
                     else None
