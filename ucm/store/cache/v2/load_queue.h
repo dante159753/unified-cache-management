@@ -23,6 +23,7 @@
  * */
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -77,6 +78,9 @@ class LoadQ {
         WaiterPtr waiter;
         bool fromCache{false};
         bool firstShard{false};
+        // True for non-leader owned-miss shards in a batched backend_->Load()
+        // call; the batch leader waits on backendTaskHandle first in FIFO order.
+        bool batchedOwner{false};
         double enqueueTp{0};
     };
 
@@ -94,6 +98,7 @@ class LoadQ {
     size_t nShardPerBlock_{0};
     size_t shardSize_{0};
     size_t timeoutMs_{0};
+    size_t loadBackendBatchSize_{32};
     std::vector<size_t> tensorSizes_{};
     std::vector<ssize_t> cpuAffinityCores_{};
     SpscRingQueue<TaskPair> waiting_{};
@@ -122,6 +127,10 @@ public:
         nShardPerBlock_ = config.blockSize / config.shardSize;
         shardSize_ = config.shardSize;
         timeoutMs_ = config.timeoutMs;
+        // Clamp batch size well below exclusive buffer capacity so DispatchShards
+        // can never stall waiting on buffer_->Get() while holding unpushed slots.
+        const size_t safeBatchCap = std::max<size_t>(1, config.loadExclusiveBufferNumber / 4);
+        loadBackendBatchSize_ = std::min(config.loadBackendBatchSize, safeBatchCap);
         tensorSizes_ = config.tensorSizes;
         cpuAffinityCores_ = config.cpuAffinityCores;
         waiting_.Setup(config.waitingQueueDepth);
@@ -201,6 +210,57 @@ private:
         }
         size_t backendSubmitCount = 0;
         size_t waitShardCount = 0;
+        size_t pushedCount = 0;
+        const size_t batchTarget = ComputeBackendBatchSize(nShard);
+        constexpr size_t kNoLeader = static_cast<size_t>(-1);
+        std::vector<ShardTask> pendingPush;
+        Detail::TaskDesc pendingBackend;
+        size_t batchLeaderIdx = kNoLeader;
+        if (batchTarget > 1) {
+            pendingPush.reserve(batchTarget * 2);
+            pendingBackend.reserve(batchTarget);
+        }
+
+        auto failPending = [&]() {
+            for (auto& pending : pendingPush) {
+                if (pending.bufferHandle.has_value() && pending.bufferHandle->Owner() &&
+                    pending.bufferHandle->GetState() != SlotState::Ready) {
+                    pending.bufferHandle->MarkFailed();
+                }
+            }
+            pendingPush.clear();
+            pendingBackend.clear();
+            batchLeaderIdx = kNoLeader;
+        };
+
+        auto flushPending = [&]() -> Status {
+            if (pendingPush.empty()) { return Status::OK(); }
+            if (!pendingBackend.empty()) {
+                const size_t batchShards = pendingBackend.size();
+                Detail::TaskDesc batchToSubmit;
+                batchToSubmit.swap(pendingBackend);
+                auto res = SubmitBackendLoadBatch(task, std::move(batchToSubmit));
+                if (!res) [[unlikely]] {
+                    failPending();
+                    return res.Error();
+                }
+                pendingPush[batchLeaderIdx].backendTaskHandle = res.Value();
+                backendSubmitCount += batchShards;
+                batchLeaderIdx = kNoLeader;
+            }
+            const auto now = NowTime::Now();
+            const size_t count = pendingPush.size();
+            for (auto& pending : pendingPush) {
+                pending.enqueueTp = now;
+                running_.Push(std::move(pending));
+            }
+            Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_load_running_enqueue_total"),
+                                 static_cast<double>(count));
+            pushedCount += count;
+            pendingPush.clear();
+            return Status::OK();
+        };
+
         for (size_t i = 0; i < nShard; ++i) {
             const auto originalIndex = indexes[i];
             auto& shard = task->desc[originalIndex];
@@ -216,35 +276,114 @@ private:
                     "Failed({}) to acquire cache buffer slot for load task({}) shard({}, "
                     "offset={}).",
                     handleRes.Error(), task->id, originalIndex, shard.index);
+                failPending();
                 RecordLoadSourceShards(i, waitShardCount);
-                RecordFailedShards(nShard - i);
-                AbortDispatchedTask(task, waiter, i, handleRes.Error());
+                RecordFailedShards(nShard - pushedCount);
+                AbortDispatchedTask(task, waiter, pushedCount, handleRes.Error());
                 return;
             }
             auto handle = std::move(handleRes).Value();
             shardTask.fromCache = handle.GetState() == SlotState::Ready;
             if (!shardTask.fromCache) { ++waitShardCount; }
-            if (handle.Owner() && !shardTask.fromCache) {
-                auto res = SubmitBackendLoad(task, shard, handle);
-                if (!res) [[unlikely]] {
-                    handle.MarkFailed();
-                    RecordLoadSourceShards(i + 1, waitShardCount);
-                    RecordFailedShards(nShard - i);
-                    AbortDispatchedTask(task, waiter, i, res.Error());
-                    return;
-                }
-                shardTask.backendTaskHandle = res.Value();
-                ++backendSubmitCount;
-            }
             shardTask.task = task;
             shardTask.shard = &shard;
             if (task->type == Task::Type::LOAD_ON_TOKEN) { shardTask.filterIndex = originalIndex; }
-            shardTask.bufferHandle = std::move(handle);
             shardTask.waiter = (i + 1 < nShard) ? nullptr : waiter;
             shardTask.firstShard = i == 0;
-            shardTask.enqueueTp = NowTime::Now();
-            running_.Push(std::move(shardTask));
-            Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_load_running_enqueue_total"), 1.0);
+
+            const bool needBackend = handle.Owner() && !shardTask.fromCache;
+            if (needBackend) {
+                if (!handle.HostAccessible()) {
+                    UC_ERROR("Load task({}) shard miss on host-inaccessible slot.", task->id);
+                    handle.MarkFailed();
+                    failPending();
+                    RecordLoadSourceShards(i + 1, waitShardCount);
+                    RecordFailedShards(nShard - pushedCount);
+                    AbortDispatchedTask(task, waiter, pushedCount,
+                                        Status::Error("load on host-inaccessible slot"));
+                    return;
+                }
+                if (backend_ == nullptr) {
+                    UC_ERROR("Load task({}) shard miss without backend.", task->id);
+                    handle.MarkFailed();
+                    failPending();
+                    RecordLoadSourceShards(i + 1, waitShardCount);
+                    RecordFailedShards(nShard - pushedCount);
+                    AbortDispatchedTask(task, waiter, pushedCount,
+                                        Status::Error("load without backend"));
+                    return;
+                }
+                if (batchTarget <= 1) {
+                    Detail::TaskDesc singleTask;
+                    singleTask.push_back(Detail::Shard{shard.owner, shard.index, {handle.Data()}});
+                    auto res = SubmitBackendLoadBatch(task, std::move(singleTask));
+                    if (!res) [[unlikely]] {
+                        handle.MarkFailed();
+                        RecordLoadSourceShards(i + 1, waitShardCount);
+                        RecordFailedShards(nShard - pushedCount);
+                        AbortDispatchedTask(task, waiter, pushedCount, res.Error());
+                        return;
+                    }
+                    shardTask.backendTaskHandle = res.Value();
+                    shardTask.bufferHandle = std::move(handle);
+                    shardTask.enqueueTp = NowTime::Now();
+                    running_.Push(std::move(shardTask));
+                    Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_load_running_enqueue_total"),
+                                         1.0);
+                    ++backendSubmitCount;
+                    ++pushedCount;
+                    continue;
+                }
+                if (pendingBackend.empty()) {
+                    batchLeaderIdx = pendingPush.size();
+                } else {
+                    shardTask.batchedOwner = true;
+                }
+                pendingBackend.push_back(Detail::Shard{shard.owner, shard.index, {handle.Data()}});
+                shardTask.bufferHandle = std::move(handle);
+                pendingPush.push_back(std::move(shardTask));
+            } else if (!shardTask.fromCache) {
+                // Flush any pending owned-miss batch before enqueuing a non-owner
+                // miss so all owned slots in the batch are marked Ready before
+                // TransferStage ever polls another rank's slot (prevents AB-BA deadlock).
+                if (!pendingPush.empty()) {
+                    auto s = flushPending();
+                    if (s.Failure()) [[unlikely]] {
+                        RecordLoadSourceShards(i + 1, waitShardCount);
+                        RecordFailedShards(nShard - pushedCount);
+                        AbortDispatchedTask(task, waiter, pushedCount, s);
+                        return;
+                    }
+                }
+                shardTask.bufferHandle = std::move(handle);
+                shardTask.enqueueTp = NowTime::Now();
+                running_.Push(std::move(shardTask));
+                Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_load_running_enqueue_total"), 1.0);
+                ++pushedCount;
+                continue;
+            } else if (pendingPush.empty()) {
+                // Zero-buffering fast path for cache hits.
+                shardTask.bufferHandle = std::move(handle);
+                shardTask.enqueueTp = NowTime::Now();
+                running_.Push(std::move(shardTask));
+                Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_load_running_enqueue_total"), 1.0);
+                ++pushedCount;
+                continue;
+            } else {
+                shardTask.bufferHandle = std::move(handle);
+                pendingPush.push_back(std::move(shardTask));
+            }
+
+            if (pendingBackend.size() >= batchTarget || pendingPush.size() >= batchTarget * 2 ||
+                i + 1 == nShard) {
+                auto s = flushPending();
+                if (s.Failure()) [[unlikely]] {
+                    RecordLoadSourceShards(i + 1, waitShardCount);
+                    RecordFailedShards(nShard - pushedCount);
+                    AbortDispatchedTask(task, waiter, pushedCount, s);
+                    return;
+                }
+            }
         }
         Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_load_backend_submit_duration_ms"),
                              (NowTime::Now() - startTp) * 1e3);
@@ -253,20 +392,19 @@ private:
         RecordLoadSourceShards(nShard, waitShardCount);
         PreallocNextShards(task, indexes);
     }
-    Expected<Detail::TaskHandle> SubmitBackendLoad(const TaskPtr& task, const Detail::Shard& shard,
-                                                   Handle& handle)
+    size_t ComputeBackendBatchSize(size_t nShard) const noexcept
     {
-        if (!handle.HostAccessible()) {
-            UC_ERROR("Load task({}) shard miss on host-inaccessible slot.", task->id);
-            return Status::Error("load on host-inaccessible slot");
-        }
-        if (backend_ == nullptr) {
-            UC_ERROR("Load task({}) shard miss without backend.", task->id);
-            return Status::Error("load without backend");
-        }
-        Detail::TaskDesc backendTask;
+        if (loadBackendBatchSize_ <= 1 || nShard <= 1) { return 1; }
+        // Tiny requests submit all misses in one shot; medium requests ramp
+        // proportionally (nShard / 8) to preserve backend/H2D pipeline overlap;
+        // large requests saturate Posix workers at loadBackendBatchSize_.
+        if (nShard <= 8) { return std::min(nShard, loadBackendBatchSize_); }
+        return std::min(loadBackendBatchSize_, std::max<size_t>(4, nShard / 8));
+    }
+    Expected<Detail::TaskHandle> SubmitBackendLoadBatch(const TaskPtr& task,
+                                                        Detail::TaskDesc&& backendTask)
+    {
         backendTask.brief = "Backend2Cache";
-        backendTask.push_back(Detail::Shard{shard.owner, shard.index, {handle.Data()}});
         auto res = backend_->Load(std::move(backendTask));
         if (!res) [[unlikely]] {
             UC_ERROR("Failed({}) to submit load task({}) to backend.", res.Error(), task->id);
@@ -465,6 +603,13 @@ private:
     }
     Status WaitShardReady(ShardTask& task)
     {
+        if (task.batchedOwner) {
+            // The batch leader already waited on the shared backendTaskHandle
+            // earlier in this FIFO queue and succeeded (failure inserts task->id
+            // into failureSet_ before we reach WaitShardReady).
+            task.bufferHandle->MarkReady();
+            return Status::OK();
+        }
         if (task.backendTaskHandle != 0) {
             const auto waitStartTp = NowTime::Now();
             auto s = backend_->Wait(task.backendTaskHandle);

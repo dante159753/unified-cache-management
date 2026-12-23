@@ -57,6 +57,7 @@ struct Config {
     size_t blockSize{0};
     size_t bufferCapacity{160ULL << 30};
     size_t loadExclusiveBufferNumber{1024};
+    size_t loadBackendBatchSize{32};
     size_t waitingQueueDepth{8192};
     size_t runningQueueDepth{524288};
     size_t timeoutMs{30000};
@@ -114,6 +115,7 @@ struct Config {
         dict.GetNumber("cache_buffer_capacity_gb", bufferCapacityGb);
         if (bufferCapacityGb != 0) { config.bufferCapacity = bufferCapacityGb << 30; }
         dict.GetNumber("cache_load_exclusive_buffer_number", config.loadExclusiveBufferNumber);
+        dict.GetNumber("cache_load_backend_batch_size", config.loadBackendBatchSize);
         dict.GetNumber("waiting_queue_depth", config.waitingQueueDepth);
         dict.GetNumber("running_queue_depth", config.runningQueueDepth);
         dict.GetNumber("timeout_ms", config.timeoutMs);
@@ -177,6 +179,9 @@ struct Config {
             return Status::InvalidParam("invalid queue depth({},{})", waitingQueueDepth,
                                         runningQueueDepth);
         }
+        if (loadBackendBatchSize == 0) {
+            return Status::InvalidParam("invalid load backend batch size(0)");
+        }
         if (EffectiveStreamNumber() < 1 || EffectiveStreamNumber() > 32) {
             return Status::InvalidParam("invalid stream number({})", EffectiveStreamNumber());
         }
@@ -226,6 +231,7 @@ struct Config {
         UC_INFO("Set {}::BlockSize to {}.", ns, blockSize);
         UC_INFO("Set {}::BufferCapacity to {}GB.", ns, bufferCapacity >> 30);
         UC_INFO("Set {}::LoadExclusiveBufferNumber to {}.", ns, loadExclusiveBufferNumber);
+        UC_INFO("Set {}::LoadBackendBatchSize to {}.", ns, loadBackendBatchSize);
         UC_INFO("Set {}::WaitingQueueDepth to {}.", ns, waitingQueueDepth);
         UC_INFO("Set {}::RunningQueueDepth to {}.", ns, runningQueueDepth);
         UC_INFO("Set {}::TimeoutMs to {}.", ns, timeoutMs);
