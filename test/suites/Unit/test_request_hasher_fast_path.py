@@ -147,3 +147,50 @@ def test_cpp_hook_unwraps_constant_list_forwards_algo_and_falls_back():
     la_res = la_hasher(_make_request(list(range(9))))
     assert len(la_res) == 2
     assert calls == []
+
+
+def test_opaque_sequence_slices_only_incremental_window():
+    """Custom sequence wrappers without _x must slice [first_start:full_end] only."""
+
+    class _OpaqueSeq:
+        def __init__(self, items):
+            self._items = list(items)
+            self.slices = []
+
+        def __len__(self):
+            return len(self._items)
+
+        def __iter__(self):
+            raise AssertionError("Must not iterate the entire token sequence")
+
+        def __getitem__(self, idx):
+            assert isinstance(idx, slice)
+            self.slices.append((idx.start, idx.stop))
+            return self._items[idx]
+
+    mod = _load_hasher_module()
+    calls = []
+
+    def fake_cpp(meta_bytes, parent_hash, token_ids, start, end, block_size, algo):
+        calls.append((type(token_ids), len(token_ids), start, end, block_size, algo))
+        return [b"\xcd" * 16 for _ in range((end - start) // block_size)]
+
+    mod["_ucmhasher"] = SimpleNamespace(hash_block_tokens_u32=fake_cpp)
+    hasher = mod["RequestHasher"]("meta:opaque")
+    block_hasher = hasher.make_request_block_hasher(4)
+
+    seq = _OpaqueSeq(range(20))
+    prev = [b"\x01" * 16] * 4  # 16 tokens already hashed
+    res = block_hasher(_make_request(seq), prev_block_hashes=prev)
+    assert res == [b"\xcd" * 16]
+    assert seq.slices == [(16, 20)]
+    assert calls == [(list, 4, 0, 4, 4, "mmh3")]
+
+    # When request exposes backing _all_token_ids, pass it directly without slicing.
+    calls.clear()
+    backing = list(range(20))
+    req = _make_request(_OpaqueSeq(backing), _all_token_ids=backing)
+    res2 = block_hasher(req, prev_block_hashes=prev)
+    assert res2 == [b"\xcd" * 16]
+    assert req.all_token_ids.slices == []
+    assert calls == [(list, 20, 16, 20, 4, "mmh3")]

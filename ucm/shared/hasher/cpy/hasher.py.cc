@@ -373,13 +373,23 @@ bool ExtractTokensU32(PyObject* seqObj, size_t startIndex, size_t endIndex,
             }
         }
     } else {
-        PyObject* fast = PySequence_Fast(seqObj, "token_ids must be a sequence");
-        if (fast != nullptr) {
-            const Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);
-            PyObject** items = PySequence_Fast_ITEMS(fast);
-            ok = endIndex <= static_cast<size_t>(n);
-            for (size_t i = 0; ok && i < count; ++i) { ok = writeItem(i, items[startIndex + i]); }
-            Py_DECREF(fast);
+        // Slice only [startIndex, endIndex) before materializing a fast sequence;
+        // calling PySequence_Fast on the whole 512K custom sequence would copy
+        // every token on every 1-block incremental decode hash.
+        PyObject* sliced = PySequence_GetSlice(seqObj, static_cast<Py_ssize_t>(startIndex),
+                                               static_cast<Py_ssize_t>(endIndex));
+        if (sliced != nullptr) {
+            PyObject* fast = PySequence_Fast(sliced, "token_ids slice must be a sequence");
+            Py_DECREF(sliced);
+            if (fast != nullptr) {
+                const Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);
+                PyObject** items = PySequence_Fast_ITEMS(fast);
+                ok = (static_cast<size_t>(n) == count);
+                for (size_t i = 0; ok && i < count; ++i) { ok = writeItem(i, items[i]); }
+                Py_DECREF(fast);
+            } else {
+                PyErr_Clear();
+            }
         } else {
             PyErr_Clear();
         }

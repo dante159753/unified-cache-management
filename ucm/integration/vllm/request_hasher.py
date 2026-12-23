@@ -378,16 +378,28 @@ class RequestHasher:
                 )
                 if full_end <= first_start:
                     return []
-                # Unwrap vLLM ConstantList to its backing Python list for O(1) access.
-                raw_tokens = getattr(token_ids, "_x", token_ids)
+                # Prefer the backing Python list to hit O(1) PyList indexing in C++.
+                # For any other custom sequence wrapper, slice only [first_start:full_end]
+                # so 1-block incremental decode hashes never iterate the entire prompt.
+                raw_tokens = getattr(request, "_all_token_ids", None)
+                if not isinstance(raw_tokens, (list, tuple)) or len(raw_tokens) != len(
+                    token_ids
+                ):
+                    raw_tokens = getattr(token_ids, "_x", token_ids)
+                cpp_start = first_start
+                cpp_end = full_end
+                if not isinstance(raw_tokens, (list, tuple)):
+                    raw_tokens = raw_tokens[first_start:full_end]
+                    cpp_start = 0
+                    cpp_end = full_end - first_start
                 cpp_hasher = globals().get("_ucmhasher")
                 if cpp_hasher is not None:
                     cpp_result = cpp_hasher.hash_block_tokens_u32(
                         binary_meta,
                         parent,
                         raw_tokens,
-                        first_start,
-                        full_end,
+                        cpp_start,
+                        cpp_end,
                         block_size,
                         resolved_algo,
                     )
@@ -396,9 +408,7 @@ class RequestHasher:
                 array_mod = globals().get("array")
                 if array_mod is not None:
                     try:
-                        tok_array = array_mod.array(
-                            "I", raw_tokens[first_start:full_end]
-                        )
+                        tok_array = array_mod.array("I", raw_tokens[cpp_start:cpp_end])
                     except (OverflowError, TypeError):
                         tok_array = None
                     if tok_array is not None and tok_array.itemsize == 4:
