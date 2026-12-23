@@ -2639,6 +2639,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         new_vllm_block_ids: tuple[list[int], ...],
         need_load: bool = True,
         computed_tokens: Optional[int] = None,
+        prof: Optional[dict[str, Any]] = None,
     ) -> FAWARequestDispatchMeta:
         """Build one request's worker-side load and dump plan.
 
@@ -2699,18 +2700,35 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         if use_decode_offload and req_meta.request is not None:
             next_hash_tokens = (len(req_meta.ucm_block_ids) + 1) * self.hash_block_size
             if len(req_meta.request.all_token_ids) >= next_hash_tokens:
+                perf = prof["perf"] if prof is not None else None
+                t_hash_start = perf() if perf is not None else 0.0
+                prev_len = len(req_meta.ucm_block_ids)
+                tok_len = len(req_meta.request.all_token_ids)
                 try:
-                    req_meta.ucm_block_ids.extend(
-                        self.request_block_hasher(
-                            req_meta.request, req_meta.ucm_block_ids
-                        )
+                    new_hashes = self.request_block_hasher(
+                        req_meta.request, req_meta.ucm_block_ids
                     )
+                    req_meta.ucm_block_ids.extend(new_hashes)
                 except Exception as e:
                     logger.error(
                         f"request {req_meta.request.request_id} hash error, stop "
                         f"offloading its decode blocks. {type(e).__name__}: {e}"
                     )
                     req_meta.request = None
+                    new_hashes = []
+                if prof is not None and perf is not None:
+                    dt_ms = (perf() - t_hash_start) * 1e3
+                    prof["hash_ms"] += dt_ms
+                    prof["n_hash"] += 1
+                    if len(prof["hash_samples"]) < 4:
+                        prof["hash_samples"].append(
+                            (
+                                prev_len,
+                                len(new_hashes),
+                                tok_len,
+                                round(dt_ms, 3),
+                            )
+                        )
             computed_end_token = computed_start_token + new_tokens
             # A block is dumped once it is both computed and hashed. With
             # async scheduling the newest output token is not visible here
@@ -2747,6 +2765,8 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         )
         step_dump_wa = getattr(req_meta, "dump_wa", True) and not defer_wa_to_finish
         if dump_end > dump_start:
+            perf = prof["perf"] if prof is not None else None
+            t_slice_start = perf() if perf is not None else 0.0
             dump_block_keys = req_meta.ucm_block_ids[dump_start:dump_end]
             window_boundary_token_idx = (
                 np.arange(dump_start + 1, dump_end + 1) * self.hash_block_size - 1
@@ -2763,6 +2783,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                         fetch_wa_block_wise=self.wa_dump_block_wise,
                     )
                 )
+            if prof is not None and perf is not None:
+                prof["slice_ms"] += (perf() - t_slice_start) * 1e3
+                prof["n_slice"] += 1
             if step_dump_wa and self.window_group_ids:
                 req_meta.last_wa_dump_block = dump_end
         req_meta.token_processed = computed_end_token
@@ -2782,12 +2805,30 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> UCMFAWAConnectorMetadata:
+        time_mod = globals().get("time")
+        perf = time_mod.perf_counter if time_mod is not None else None
+        t0 = perf() if perf is not None else 0.0
+        prof: Optional[dict[str, Any]] = (
+            {
+                "perf": perf,
+                "hash_ms": 0.0,
+                "n_hash": 0,
+                "hash_samples": [],
+                "slice_ms": 0.0,
+                "n_slice": 0,
+            }
+            if perf is not None
+            else None
+        )
         preempted_req_ids, resumed_req_ids = self._record_meta_preemptions(
             scheduler_output
         )
+        t_preempt = perf() if perf is not None else 0.0
         requests_dispatch_meta: dict[str, FAWARequestDispatchMeta] = {}
+        n_new = 0
         # New requests may need both external-prefix load and new-block dump.
         for request in scheduler_output.scheduled_new_reqs:
+            n_new += 1
             request_id, vllm_block_ids = request.req_id, request.block_ids
             resumed_req_ids.discard(request_id)
             req_meta = self.requests_meta.get(request_id)
@@ -2809,9 +2850,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                         )
                         else None
                     ),
+                    prof=prof,
                 )
                 if dispatch.load_keys or dispatch.dump_keys:
                     requests_dispatch_meta[request_id] = dispatch
+        t_new = perf() if perf is not None else 0.0
 
         use_decode_offload = getattr(self, "use_decode_offload", False)
         is_kv_consumer = getattr(self, "_is_kv_consumer", False)
@@ -2819,12 +2862,15 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         pending_final = getattr(self, "_pending_final_dump_dispatches", None)
         wa_on_finish_only = getattr(self, "decode_dump_state_on_finish_only", True)
         defer_fa_decode_dumps = self._should_defer_decode_dump(pending_final)
+        n_cached = 0
+        n_cached_dispatch = 0
         for (
             request_id,
             resumed_from_preemption,
             raw_new_block_ids,
             computed,
         ) in _iter_cached_reqs(scheduler_output.scheduled_cached_reqs, resumed_req_ids):
+            n_cached += 1
             req_meta = self.requests_meta.get(request_id)
             if not req_meta:
                 continue
@@ -2892,6 +2938,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 )
                 if resumed_from_preemption:
                     req_meta.vllm_block_ids = tuple([] for _ in self.group_metas)
+            n_cached_dispatch += 1
             dispatch = self._generate_dispatch_meta(
                 req_meta,
                 num_scheduled_tokens[request_id],
@@ -2909,9 +2956,11 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     )
                     else None
                 ),
+                prof=prof,
             )
             if dispatch.load_keys or dispatch.dump_keys:
                 requests_dispatch_meta[request_id] = dispatch
+        t_cached = perf() if perf is not None else 0.0
 
         for request_id in scheduler_output.finished_req_ids:
             self._retire_finished_req_id(request_id, resumed_req_ids)
@@ -2940,6 +2989,7 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 for dispatch in requests_dispatch_meta.values()
             ),
         )
+        t_retire = perf() if perf is not None else 0.0
 
         has_wa_dumps = bool(getattr(self, "window_group_ids", ())) and any(
             dispatch.dump_keys and dispatch.dump_wa
@@ -2956,6 +3006,36 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 for block_id in group_block_ids
             )
             dump_batch_id = self._pin_dump_blocks(window_block_ids)
+        t_end = perf() if perf is not None else 0.0
+        total_ms = (t_end - t0) * 1e3 if perf is not None else 0.0
+        if prof is not None and total_ms >= 5.0:
+            slow_count = getattr(self, "_slow_build_meta_log_count", 0)
+            if slow_count < 30:
+                self._slow_build_meta_log_count = slow_count + 1
+                logger.info(
+                    "[FAWA slow build_connector_meta #%d] total=%.2fms "
+                    "preempt=%.2fms new=%.2fms(n=%d) cached=%.2fms(n=%d,disp=%d) "
+                    "hash=%.2fms(n=%d,samples=%s) slice=%.2fms(n=%d) "
+                    "retire=%.2fms pin=%.2fms(has_wa=%s) defer=%s dumps=%d",
+                    slow_count + 1,
+                    total_ms,
+                    (t_preempt - t0) * 1e3,
+                    (t_new - t_preempt) * 1e3,
+                    n_new,
+                    (t_cached - t_new) * 1e3,
+                    n_cached,
+                    n_cached_dispatch,
+                    prof["hash_ms"],
+                    prof["n_hash"],
+                    prof["hash_samples"],
+                    prof["slice_ms"],
+                    prof["n_slice"],
+                    (t_retire - t_cached) * 1e3,
+                    (t_end - t_retire) * 1e3,
+                    has_wa_dumps,
+                    defer_fa_decode_dumps,
+                    sum(1 for d in requests_dispatch_meta.values() if d.dump_keys),
+                )
         return UCMFAWAConnectorMetadata(
             requests_dispatch_meta,
             preempted_req_ids,
