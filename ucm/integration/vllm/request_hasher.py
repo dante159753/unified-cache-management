@@ -1,12 +1,19 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import array
 import ast
 import hashlib
 import inspect
 import pickle
+import sys
 import textwrap
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
+
+try:
+    from ucm.shared.hasher import ucmhasher as _ucmhasher
+except ImportError:  # pragma: no cover - optional compiled fast path
+    _ucmhasher = None
 
 if TYPE_CHECKING:
     from vllm.v1.request import Request
@@ -223,6 +230,8 @@ class RequestHasher:
             raise ValueError(f"cache_size must be non-negative, got {cache_size}.")
 
         root = self.seed if initial_hash is None else initial_hash
+        binary_meta = self.meta_bytes + b"UCM_BLOCK_U32_V1"
+        binary_base_md5 = hashlib.md5(binary_meta)
         hot_cache: dict[tuple[Any, ...], bytes] | None = {} if cache_size > 0 else None
         cold_cache: dict[tuple[Any, ...], bytes] = {}
         gen_cap = max(1, (cache_size + 1) // 2) if cache_size > 0 else 0
@@ -258,6 +267,50 @@ class RequestHasher:
             if prev_block_hashes:
                 parent = prev_block_hashes[-1]
                 first_start = len(prev_block_hashes) * block_size
+
+            if not has_extra and not lookahead:
+                full_end = (
+                    first_start
+                    + ((num_tokens - first_start) // block_size) * block_size
+                )
+                if full_end <= first_start:
+                    return []
+                cpp_hasher = globals().get("_ucmhasher")
+                if cpp_hasher is not None:
+                    cpp_result = cpp_hasher.hash_block_tokens_u32(
+                        binary_meta,
+                        parent,
+                        token_ids,
+                        first_start,
+                        full_end,
+                        block_size,
+                    )
+                    if cpp_result is not None:
+                        return cpp_result
+                array_mod = globals().get("array")
+                if array_mod is not None:
+                    try:
+                        tok_array = array_mod.array(
+                            "I", token_ids[first_start:full_end]
+                        )
+                    except (OverflowError, TypeError):
+                        tok_array = None
+                    if tok_array is not None and tok_array.itemsize == 4:
+                        sys_mod = globals().get("sys")
+                        if sys_mod is not None and sys_mod.byteorder != "little":
+                            tok_array.byteswap()
+                        raw = memoryview(tok_array).cast("B")
+                        step = block_size * 4
+                        fast_hashes: list[bytes] = []
+                        cur_parent = parent
+                        for off in range(0, len(raw), step):
+                            h = binary_base_md5.copy()
+                            h.update(cur_parent)
+                            h.update(raw[off : off + step])
+                            cur_parent = h.digest()
+                            fast_hashes.append(cur_parent)
+                        return fast_hashes
+
             curr_mm_idx = 0
             block_hashes: list[bytes] = []
 
