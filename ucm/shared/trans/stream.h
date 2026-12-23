@@ -91,6 +91,27 @@ public:
         }
         return Status::OK();
     }
+    virtual bool SupportsBatchCopy() const noexcept { return false; }
+    virtual Status HostToDeviceBatchAsync(void* const* srcs, void* const* dsts, const size_t* sizes,
+                                          size_t count)
+    {
+        for (size_t i = 0; i < count; ++i) {
+            if (sizes[i] == 0 || srcs[i] == nullptr || dsts[i] == nullptr) { continue; }
+            auto s = HostToDeviceAsync(srcs[i], dsts[i], sizes[i]);
+            if (s.Failure()) [[unlikely]] { return s; }
+        }
+        return Status::OK();
+    }
+    virtual Status DeviceToHostBatchAsync(void* const* srcs, void* const* dsts, const size_t* sizes,
+                                          size_t count)
+    {
+        for (size_t i = 0; i < count; ++i) {
+            if (sizes[i] == 0 || srcs[i] == nullptr || dsts[i] == nullptr) { continue; }
+            auto s = DeviceToHostAsync(srcs[i], dsts[i], sizes[i]);
+            if (s.Failure()) [[unlikely]] { return s; }
+        }
+        return Status::OK();
+    }
     virtual Status AppendCallback(std::function<void(bool)> cb) = 0;
     virtual Status Synchronized() = 0;
     virtual Status WaitEvent(const Event& event) = 0;

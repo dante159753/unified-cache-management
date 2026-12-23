@@ -78,6 +78,11 @@ public:
         return true;
     }
 
+    bool Empty() const noexcept
+    {
+        return tail_.load(std::memory_order_relaxed) == head_.load(std::memory_order_acquire);
+    }
+
     bool TryPop(T& value)
     {
         const size_t currentHead = head_.load(std::memory_order_acquire);

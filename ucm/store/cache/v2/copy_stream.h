@@ -183,6 +183,23 @@ public:
         return s;
     }
 
+    bool SupportsBatchCopy() const noexcept
+    {
+        return !streams_.empty() && streams_.front()->SupportsBatchCopy();
+    }
+
+    Status HostToDeviceBatchAsync(const std::vector<void*>& srcs, const std::vector<void*>& dsts,
+                                  const std::vector<size_t>& sizes) noexcept
+    {
+        if (sizes.empty()) { return Status::OK(); }
+        auto stream = NextStream();
+        if (!stream) [[unlikely]] { return Status::Error("copy stream is not setup"); }
+        auto s =
+            stream->HostToDeviceBatchAsync(srcs.data(), dsts.data(), sizes.data(), sizes.size());
+        if (s.Failure()) [[unlikely]] { SyncAfterFailure(*stream); }
+        return s;
+    }
+
     Status DeviceToHostGatherAsync(void** device, void* host,
                                    const std::vector<size_t>& sizes) noexcept
     {
