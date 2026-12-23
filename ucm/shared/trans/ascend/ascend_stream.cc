@@ -22,6 +22,8 @@
  * SOFTWARE.
  * */
 #include "ascend_stream.h"
+#include <algorithm>
+#include <vector>
 
 namespace UC::Trans {
 
@@ -41,6 +43,9 @@ AscendStream::~AscendStream()
 
 Status AscendStream::Setup()
 {
+#ifdef UCM_ASCEND_HAS_MEMCPY_BATCH_ASYNC
+    (void)aclrtGetDevice(&deviceId_);
+#endif
     auto ret =
         aclrtCreateStreamWithConfig(&stream_, 0, ACL_STREAM_FAST_LAUNCH | ACL_STREAM_FAST_SYNC);
     if (ret != ACL_SUCCESS) [[unlikely]] { return Status{ret, std::to_string(ret)}; }
@@ -100,6 +105,32 @@ Status AscendStream::DeviceToHostAsync(void* device[], void* host, size_t size, 
     return Status::OK();
 }
 
+Status AscendStream::DeviceToHostAsync(void* device[], void* host, const std::vector<size_t>& sizes)
+{
+#ifdef UCM_ASCEND_HAS_MEMCPY_BATCH_ASYNC
+    if (sizes.size() <= 1) { return Stream::DeviceToHostAsync(device, host, sizes); }
+    thread_local std::vector<void*> srcs;
+    thread_local std::vector<void*> dsts;
+    thread_local std::vector<size_t> validSizes;
+    srcs.clear();
+    dsts.clear();
+    validSizes.clear();
+    size_t offset = 0;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        if (sizes[i] != 0 && device[i] != nullptr) {
+            srcs.push_back(device[i]);
+            dsts.push_back(static_cast<void*>(static_cast<int8_t*>(host) + offset));
+            validSizes.push_back(sizes[i]);
+        }
+        offset += sizes[i];
+    }
+    return MemcpyBatchAsync(srcs.data(), dsts.data(), validSizes.data(), validSizes.size(),
+                            ACL_MEMCPY_DEVICE_TO_HOST);
+#else
+    return Stream::DeviceToHostAsync(device, host, sizes);
+#endif
+}
+
 Status AscendStream::HostToDevice(void* host, void* device, size_t size)
 {
     auto ret = aclrtMemcpy(device, size, host, size, ACL_MEMCPY_HOST_TO_DEVICE);
@@ -146,6 +177,128 @@ Status AscendStream::HostToDeviceAsync(void* host, void* device[], size_t size, 
     }
     return Status::OK();
 }
+
+Status AscendStream::HostToDeviceAsync(void* host, void* device[], const std::vector<size_t>& sizes)
+{
+#ifdef UCM_ASCEND_HAS_MEMCPY_BATCH_ASYNC
+    if (sizes.size() <= 1) { return Stream::HostToDeviceAsync(host, device, sizes); }
+    thread_local std::vector<void*> srcs;
+    thread_local std::vector<void*> dsts;
+    thread_local std::vector<size_t> validSizes;
+    srcs.clear();
+    dsts.clear();
+    validSizes.clear();
+    size_t offset = 0;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        if (sizes[i] != 0 && device[i] != nullptr) {
+            srcs.push_back(static_cast<void*>(static_cast<int8_t*>(host) + offset));
+            dsts.push_back(device[i]);
+            validSizes.push_back(sizes[i]);
+        }
+        offset += sizes[i];
+    }
+    return MemcpyBatchAsync(srcs.data(), dsts.data(), validSizes.data(), validSizes.size(),
+                            ACL_MEMCPY_HOST_TO_DEVICE);
+#else
+    return Stream::HostToDeviceAsync(host, device, sizes);
+#endif
+}
+
+Status AscendStream::HostToDeviceBatchAsync(void* const* srcs, void* const* dsts,
+                                            const size_t* sizes, size_t count)
+{
+#ifdef UCM_ASCEND_HAS_MEMCPY_BATCH_ASYNC
+    return MemcpyBatchAsync(srcs, dsts, sizes, count, ACL_MEMCPY_HOST_TO_DEVICE);
+#else
+    return Stream::HostToDeviceBatchAsync(srcs, dsts, sizes, count);
+#endif
+}
+
+Status AscendStream::DeviceToHostBatchAsync(void* const* srcs, void* const* dsts,
+                                            const size_t* sizes, size_t count)
+{
+#ifdef UCM_ASCEND_HAS_MEMCPY_BATCH_ASYNC
+    return MemcpyBatchAsync(srcs, dsts, sizes, count, ACL_MEMCPY_DEVICE_TO_HOST);
+#else
+    return Stream::DeviceToHostBatchAsync(srcs, dsts, sizes, count);
+#endif
+}
+
+#ifdef UCM_ASCEND_HAS_MEMCPY_BATCH_ASYNC
+Status AscendStream::MemcpyBatchAsync(void* const* srcs, void* const* dsts, const size_t* sizes,
+                                      size_t count, aclrtMemcpyKind kind)
+{
+    if (count == 0) { return Status::OK(); }
+    if (count == 1) {
+        if (sizes[0] == 0 || srcs[0] == nullptr || dsts[0] == nullptr) { return Status::OK(); }
+        auto ret = aclrtMemcpyAsync(dsts[0], sizes[0], srcs[0], sizes[0], kind, stream_);
+        if (ret == ACL_SUCCESS) { return Status::OK(); }
+        return Status{ret, std::to_string(ret)};
+    }
+    int32_t devId = deviceId_;
+    if (devId < 0) [[unlikely]] {
+        auto devRet = aclrtGetDevice(&devId);
+        if (devRet != ACL_SUCCESS) [[unlikely]] {
+            return Status{devRet, std::to_string(devRet)};
+        }
+        deviceId_ = devId;
+    }
+    aclrtMemLocation hostLoc = {};
+    hostLoc.type = ACL_MEM_LOCATION_TYPE_HOST;
+    hostLoc.id = 0;
+    aclrtMemLocation devLoc = {};
+    devLoc.type = ACL_MEM_LOCATION_TYPE_DEVICE;
+    devLoc.id = devId;
+
+    aclrtMemcpyBatchAttr attr = {};
+    if (kind == ACL_MEMCPY_HOST_TO_DEVICE) {
+        attr.srcLoc = hostLoc;
+        attr.dstLoc = devLoc;
+    } else {
+        attr.srcLoc = devLoc;
+        attr.dstLoc = hostLoc;
+    }
+
+    thread_local std::vector<void*> batchSrcs;
+    thread_local std::vector<void*> batchDsts;
+    thread_local std::vector<size_t> batchSizes;
+    batchSrcs.clear();
+    batchDsts.clear();
+    batchSizes.clear();
+    batchSrcs.reserve(count);
+    batchDsts.reserve(count);
+    batchSizes.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (sizes[i] == 0 || srcs[i] == nullptr || dsts[i] == nullptr) { continue; }
+        batchSrcs.push_back(srcs[i]);
+        batchDsts.push_back(dsts[i]);
+        batchSizes.push_back(sizes[i]);
+    }
+    const size_t validCount = batchSizes.size();
+    if (validCount == 0) { return Status::OK(); }
+
+    // Chunk below CANN's 2048 per-call numBatches ceiling on Ascend 950DT.
+    constexpr size_t kMaxMemcpyBatchCount = 1024;
+    size_t offset = 0;
+    while (offset < validCount) {
+        const size_t chunk = std::min(kMaxMemcpyBatchCount, validCount - offset);
+        if (chunk == 1) {
+            auto ret = aclrtMemcpyAsync(batchDsts[offset], batchSizes[offset], batchSrcs[offset],
+                                        batchSizes[offset], kind, stream_);
+            if (ret != ACL_SUCCESS) [[unlikely]] { return Status{ret, std::to_string(ret)}; }
+        } else {
+            size_t attrIdx = 0;
+            size_t failIdx = 0;
+            auto ret = aclrtMemcpyBatchAsync(batchDsts.data() + offset, batchSizes.data() + offset,
+                                             batchSrcs.data() + offset, batchSizes.data() + offset,
+                                             chunk, &attr, &attrIdx, 1, &failIdx, stream_);
+            if (ret != ACL_SUCCESS) [[unlikely]] { return Status{ret, std::to_string(ret)}; }
+        }
+        offset += chunk;
+    }
+    return Status::OK();
+}
+#endif
 
 Status AscendStream::DeviceToDevice(void* source, void* destination, size_t size)
 {

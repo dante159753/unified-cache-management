@@ -33,6 +33,7 @@
 #include <numeric>
 #include <optional>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #include "cache_buffer.h"
@@ -49,6 +50,15 @@
 #include "ucmstore_v1.h"
 
 namespace UC::Cache2 {
+
+template <typename T, typename = void>
+struct HasHostToDeviceBatchAsync : std::false_type {};
+
+template <typename T>
+struct HasHostToDeviceBatchAsync<
+    T, std::void_t<decltype(std::declval<T&>().HostToDeviceBatchAsync(
+           std::declval<const std::vector<void*>&>(), std::declval<const std::vector<void*>&>(),
+           std::declval<const std::vector<size_t>&>()))>> : std::true_type {};
 
 /**
  * @brief Load pipeline: host cache buffer (filled from backend) -> device.
@@ -99,6 +109,7 @@ class LoadQ {
     size_t shardSize_{0};
     size_t timeoutMs_{0};
     size_t loadBackendBatchSize_{32};
+    size_t loadH2dBatchSize_{32};
     std::vector<size_t> tensorSizes_{};
     std::vector<ssize_t> cpuAffinityCores_{};
     SpscRingQueue<TaskPair> waiting_{};
@@ -106,6 +117,11 @@ class LoadQ {
     std::thread dispatcher_{};
     std::thread transfer_{};
     std::vector<ShardTask> holder_{};
+    std::vector<void*> h2dBatchSrcs_{};
+    std::vector<void*> h2dBatchDsts_{};
+    std::vector<size_t> h2dBatchSizes_{};
+    TaskPtr h2dBatchTask_{};
+    size_t h2dBatchShards_{0};
 
 public:
     LoadQ() = default;
@@ -131,6 +147,7 @@ public:
         // can never stall waiting on buffer_->Get() while holding unpushed slots.
         const size_t safeBatchCap = std::max<size_t>(1, config.loadExclusiveBufferNumber / 4);
         loadBackendBatchSize_ = std::min(config.loadBackendBatchSize, safeBatchCap);
+        loadH2dBatchSize_ = config.loadH2dBatchSize;
         tensorSizes_ = config.tensorSizes;
         cpuAffinityCores_ = config.cpuAffinityCores;
         waiting_.Setup(config.waitingQueueDepth);
@@ -511,11 +528,21 @@ private:
             return;
         }
         if (failureSet_->Contains(task.task->id)) {
+            ClearH2dBatch();
             DiscardFailedShard(task);
             FinishShard(stream, std::move(task), Status::Error());
             return;
         }
-        auto s = WaitShardReady(task);
+        // Flush any already-ready H2D batch before blocking on backend I/O or
+        // another rank's slot so DMA runs in parallel with the wait.
+        const bool mayWait =
+            !task.batchedOwner &&
+            (task.backendTaskHandle != 0 ||
+             !task.bufferHandle.has_value() ||
+             task.bufferHandle->GetState() != SlotState::Ready);
+        auto s = Status::OK();
+        if (mayWait && !h2dBatchSizes_.empty()) { s = FlushH2dBatch(stream); }
+        if (s.Success()) { s = WaitShardReady(task); }
         if (s.Success() && task.firstShard && task.task->desc.prerequisiteHandle != 0) {
             // CopyStream applies the dependency to every rotating copy stream.
             s = stream.WaitEvent(Trans::Event{task.task->desc.prerequisiteHandle});
@@ -526,6 +553,7 @@ private:
         }
         if (s.Success()) { s = ScatterShard(stream, task); }
         if (s.Failure()) [[unlikely]] {
+            ClearH2dBatch();
             RecordShardResults(holder_, &task, false);
             FinishShard(stream, std::move(task), s);
             return;
@@ -645,6 +673,35 @@ private:
     }
     Status ScatterShard(StreamT& stream, ShardTask& task)
     {
+        if constexpr (HasHostToDeviceBatchAsync<StreamT>::value) {
+            if (!ioAggregation_ && !sdmaDirect_ && task.bufferHandle->HostAccessible() &&
+                loadH2dBatchSize_ > 1 && stream.SupportsBatchCopy()) {
+                constexpr size_t kMaxH2dBatchFragments = 512;
+                auto* hostBase = static_cast<int8_t*>(task.bufferHandle->Data());
+                void** dsts = task.shard->addrs.data();
+                size_t offset = 0;
+                for (size_t i = 0; i < tensorSizes_.size(); ++i) {
+                    const size_t sz = tensorSizes_[i];
+                    if (sz != 0 && dsts[i] != nullptr) {
+                        h2dBatchSrcs_.push_back(static_cast<void*>(hostBase + offset));
+                        h2dBatchDsts_.push_back(dsts[i]);
+                        h2dBatchSizes_.push_back(sz);
+                    }
+                    offset += sz;
+                }
+                h2dBatchTask_ = task.task;
+                ++h2dBatchShards_;
+                if (task.waiter != nullptr || h2dBatchShards_ >= loadH2dBatchSize_ ||
+                    h2dBatchSizes_.size() >= kMaxH2dBatchFragments || running_.Empty()) {
+                    return FlushH2dBatch(stream);
+                }
+                return Status::OK();
+            }
+        }
+        if (!h2dBatchSizes_.empty()) {
+            auto flushStatus = FlushH2dBatch(stream);
+            if (flushStatus.Failure()) [[unlikely]] { return flushStatus; }
+        }
         const auto startTp = NowTime::Now();
         /* SDMA Direct feeds device descriptors, so the host side has to be the
          * device-visible alias rather than the CPU address. */
@@ -663,6 +720,39 @@ private:
             Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_h2d_errors_total"), 1.0);
         }
         return s;
+    }
+    Status FlushH2dBatch(StreamT& stream)
+    {
+        if (h2dBatchSizes_.empty()) {
+            ClearH2dBatch();
+            return Status::OK();
+        }
+        if constexpr (HasHostToDeviceBatchAsync<StreamT>::value) {
+            const auto startTp = NowTime::Now();
+            auto s = stream.HostToDeviceBatchAsync(h2dBatchSrcs_, h2dBatchDsts_, h2dBatchSizes_);
+            const auto h2dSubmitMs = (NowTime::Now() - startTp) * 1e3;
+            Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_h2d_submit_ms"), h2dSubmitMs);
+            if (h2dBatchTask_) { h2dBatchTask_->totalH2dSubmitMs += h2dSubmitMs; }
+            if (s.Failure()) [[unlikely]] {
+                UC_ERROR("Failed({}) to batch-copy {} shards for load task({}).", s,
+                         h2dBatchShards_, h2dBatchTask_ ? h2dBatchTask_->id : 0);
+                Metrics::UpdateStats(NAME_TO_METRIC_ID("cache_h2d_errors_total"), 1.0);
+            }
+            ClearH2dBatch();
+            return s;
+        } else {
+            (void)stream;
+            ClearH2dBatch();
+            return Status::OK();
+        }
+    }
+    void ClearH2dBatch() noexcept
+    {
+        h2dBatchSrcs_.clear();
+        h2dBatchDsts_.clear();
+        h2dBatchSizes_.clear();
+        h2dBatchTask_.reset();
+        h2dBatchShards_ = 0;
     }
     Status SynchronizeH2d(StreamT& stream, const ShardTask& task)
     {
@@ -687,6 +777,7 @@ private:
     }
     void ReleaseHolder(StreamT& stream)
     {
+        ClearH2dBatch();
         if (holder_.empty()) { return; }
         stream.Synchronize();
         holder_.clear();

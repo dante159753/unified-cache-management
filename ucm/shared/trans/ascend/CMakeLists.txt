@@ -15,6 +15,42 @@ add_library(trans STATIC
 if(ASCEND_SUPPORTS_REGISTER_PIN)
     target_compile_definitions(trans PRIVATE ASCEND_SUPPORTS_REGISTER_PIN=1)
 endif()
+include(CMakePushCheckState)
+include(CheckCXXSourceCompiles)
+cmake_push_check_state(RESET)
+set(CMAKE_REQUIRED_INCLUDES "${ASCEND_ROOT}/include")
+set(CMAKE_REQUIRED_LIBRARIES ascendcl)
+set(CMAKE_REQUIRED_LINK_OPTIONS "-L${ASCEND_ROOT}/lib64" "-Wl,-rpath-link,${ASCEND_ROOT}/lib64")
+check_cxx_source_compiles("
+#include <acl/acl_rt.h>
+#include <cstddef>
+int main() {
+    aclrtMemLocation hostLoc = {};
+    hostLoc.type = ACL_MEM_LOCATION_TYPE_HOST;
+    hostLoc.id = 0;
+    aclrtMemLocation devLoc = {};
+    devLoc.type = ACL_MEM_LOCATION_TYPE_DEVICE;
+    devLoc.id = 0;
+    aclrtMemcpyBatchAttr attr = {};
+    attr.srcLoc = hostLoc;
+    attr.dstLoc = devLoc;
+    size_t attrIdx = 0;
+    size_t failIdx = 0;
+    void* dst = nullptr;
+    void* src = nullptr;
+    size_t sz = 0;
+    aclrtStream stream = nullptr;
+    (void)aclrtMemcpyBatchAsync(&dst, &sz, &src, &sz, 1, &attr, &attrIdx, 1, &failIdx, stream);
+    return 0;
+}
+" UCM_ASCEND_HAS_MEMCPY_BATCH_ASYNC)
+cmake_pop_check_state()
+if(UCM_ASCEND_HAS_MEMCPY_BATCH_ASYNC)
+    message(STATUS "Ascend runtime supports aclrtMemcpyBatchAsync; enabling batched H2D/D2H copies")
+    target_compile_definitions(trans PRIVATE UCM_ASCEND_HAS_MEMCPY_BATCH_ASYNC=1)
+else()
+    message(STATUS "Ascend runtime does not support aclrtMemcpyBatchAsync; using aclrtMemcpyAsync")
+endif()
 if(UCM_RUNTIME_ASCEND_IO_AGGREGATION OR UCM_RUNTIME_ASCEND_SDMA_DIRECT)
     set(ASCEND_ARCH_DIR "${ASCEND_ROOT}/aarch64-linux" CACHE PATH
         "Path to Ascend architecture-specific directory")

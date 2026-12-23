@@ -36,6 +36,11 @@ protected:
     aclrtStream stream_{nullptr};
     std::atomic_bool stop_{false};
     std::thread cbThread_;
+#ifdef UCM_ASCEND_HAS_MEMCPY_BATCH_ASYNC
+    int32_t deviceId_{-1};
+    Status MemcpyBatchAsync(void* const* srcs, void* const* dsts, const size_t* sizes, size_t count,
+                            aclrtMemcpyKind kind);
+#endif
 
 public:
     ~AscendStream() override;
@@ -47,6 +52,7 @@ public:
     Status DeviceToHostAsync(void* device, void* host, size_t size) override;
     Status DeviceToHostAsync(void* device[], void* host[], size_t size, size_t number) override;
     Status DeviceToHostAsync(void* device[], void* host, size_t size, size_t number) override;
+    Status DeviceToHostAsync(void* device[], void* host, const std::vector<size_t>& sizes) override;
 
     Status HostToDevice(void* host, void* device, size_t size) override;
     Status HostToDevice(void* host[], void* device[], size_t size, size_t number) override;
@@ -54,6 +60,20 @@ public:
     Status HostToDeviceAsync(void* host, void* device, size_t size) override;
     Status HostToDeviceAsync(void* host[], void* device[], size_t size, size_t number) override;
     Status HostToDeviceAsync(void* host, void* device[], size_t size, size_t number) override;
+    Status HostToDeviceAsync(void* host, void* device[], const std::vector<size_t>& sizes) override;
+
+    bool SupportsBatchCopy() const noexcept override
+    {
+#ifdef UCM_ASCEND_HAS_MEMCPY_BATCH_ASYNC
+        return true;
+#else
+        return false;
+#endif
+    }
+    Status HostToDeviceBatchAsync(void* const* srcs, void* const* dsts, const size_t* sizes,
+                                  size_t count) override;
+    Status DeviceToHostBatchAsync(void* const* srcs, void* const* dsts, const size_t* sizes,
+                                  size_t count) override;
 
     Status DeviceToDevice(void* source, void* destination, size_t size) override;
     Status DeviceToDevice(void* source[], void* destination[], size_t size, size_t number) override;
