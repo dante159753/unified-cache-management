@@ -426,7 +426,9 @@ py::object HashBlockTokensU32(const py::bytes& metaBytes, const py::bytes& paren
     const size_t blockBytes = blockSize * sizeof(uint32_t);
 
     {
-        py::gil_scoped_release releaseGil;
+        // Keep the GIL held: hashing 1 block takes <1 us and 4096 blocks <0.5 ms
+        // (mmh3). Releasing the GIL inside EngineCore's scheduler loop lets
+        // background ZMQ/deserialization threads preempt it for 10-65 ms.
         if (useMmh3) {
             uint64_t seed1 = 0;
             uint64_t seed2 = 0;

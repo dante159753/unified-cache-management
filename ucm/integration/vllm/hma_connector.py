@@ -2607,9 +2607,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 # Pad short snapshots with identical copies of the first block;
                 # loading repeats the same bytes into the same destination.
                 boundary_block_indices = np.maximum(boundary_block_indices, 0)
-                return np.array(group_block_ids)[
-                    boundary_block_indices.flatten()
-                ].tolist()
+                return [
+                    group_block_ids[i]
+                    for i in boundary_block_indices.flatten().tolist()
+                ]
             else:
                 # Chunk-wise WA stores only the tail for the final boundary.
                 boundary_block_idx = (
@@ -2626,11 +2627,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                     dtype=np.int64,
                 )
                 indices = np.maximum(indices, 0)
-                return np.array(group_block_ids)[indices].tolist()
+                return [group_block_ids[i] for i in indices.tolist()]
         # FA rows map each canonical hash block to its containing group block.
-        return np.array(group_block_ids)[
-            window_boundary_token_idx // group_meta.token_block_size
-        ].tolist()
+        fa_indices = (window_boundary_token_idx // group_meta.token_block_size).tolist()
+        return [group_block_ids[i] for i in fa_indices]
 
     def _generate_dispatch_meta(
         self,
@@ -2660,8 +2660,10 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                 f"FAWA dispatch metadata expected {len(req_meta.vllm_block_ids)} "
                 f"KV cache groups, got {len(new_vllm_block_ids)}."
             )
+        transient_group_ids = getattr(self, "transient_group_ids", ())
         for group_id, block_ids in enumerate(new_vllm_block_ids):
-            req_meta.vllm_block_ids[group_id].extend(block_ids)
+            if block_ids and group_id not in transient_group_ids:
+                req_meta.vllm_block_ids[group_id].extend(block_ids)
 
         all_group_block_ids = req_meta.vllm_block_ids
         load_block_keys: list[bytes] = []
@@ -2838,8 +2840,9 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                             f"{len(req_meta.vllm_block_ids)} KV cache groups, "
                             f"got {len(raw_new_block_ids)}."
                         )
+                    transient_group_ids = getattr(self, "transient_group_ids", ())
                     for group_id, block_ids in enumerate(raw_new_block_ids):
-                        if block_ids:
+                        if block_ids and group_id not in transient_group_ids:
                             req_meta.vllm_block_ids[group_id].extend(block_ids)
                 if not use_decode_offload:
                     if req_meta.token_processed >= req_meta.num_token_ids:
