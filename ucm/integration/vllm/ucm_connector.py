@@ -5221,6 +5221,14 @@ class UCMConnector(KVConnectorBase_V1, SupportsHMA):
         ucm_config = Config(vllm_config.kv_transfer_config)
         self.engine_id = vllm_config.kv_transfer_config.engine_id.rsplit("_dp", 1)[0]
         self.launch_config = ucm_config.get_config()
+        RequestHasher.configure(
+            getattr(vllm_config, "num_hash_lookahead_tokens", 0),
+            block_hash_algo=(
+                self.launch_config.get("block_hash_algo", "mmh3")
+                if self.launch_config is not None
+                else "mmh3"
+            ),
+        )
         self._worker_rank = (
             get_world_group().rank
             if role == KVConnectorRole.WORKER

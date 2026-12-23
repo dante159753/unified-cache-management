@@ -5,6 +5,7 @@ import ast
 import hashlib
 import inspect
 import pickle
+import struct
 import sys
 import textwrap
 from collections.abc import Callable
@@ -14,6 +15,75 @@ try:
     from ucm.shared.hasher import ucmhasher as _ucmhasher
 except ImportError:  # pragma: no cover - optional compiled fast path
     _ucmhasher = None
+
+_SUPPORTED_BLOCK_HASH_ALGOS = ("mmh3", "md5")
+
+
+def _mmh3_x64_128(data: bytes, seed1: int = 0, seed2: int = 0) -> tuple[int, int]:
+    """Pure-Python MurmurHash3_x64_128 matching ucmhasher bit-for-bit."""
+    mask = 0xFFFFFFFFFFFFFFFF
+    c1 = 0x87C37B91114253D5
+    c2 = 0x4CF5AD432745937F
+    h1 = seed1 & mask
+    h2 = seed2 & mask
+    length = len(data)
+    nblocks = length // 16
+    mv = memoryview(data)
+
+    for i in range(nblocks):
+        k1, k2 = struct.unpack_from("<2Q", mv, i * 16)
+        k1 = (k1 * c1) & mask
+        k1 = ((k1 << 31) | (k1 >> 33)) & mask
+        k1 = (k1 * c2) & mask
+        h1 ^= k1
+        h1 = ((h1 << 27) | (h1 >> 37)) & mask
+        h1 = (h1 + h2) & mask
+        h1 = (h1 * 5 + 0x52DCE729) & mask
+
+        k2 = (k2 * c2) & mask
+        k2 = ((k2 << 33) | (k2 >> 31)) & mask
+        k2 = (k2 * c1) & mask
+        h2 ^= k2
+        h2 = ((h2 << 31) | (h2 >> 33)) & mask
+        h2 = (h2 + h1) & mask
+        h2 = (h2 * 5 + 0x38495AB5) & mask
+
+    tail = mv[nblocks * 16 :]
+    rem = length & 15
+    k1 = 0
+    k2 = 0
+    if rem > 8:
+        for j in range(rem - 1, 7, -1):
+            k2 = (k2 << 8) | tail[j]
+        k2 = (k2 * c2) & mask
+        k2 = ((k2 << 33) | (k2 >> 31)) & mask
+        k2 = (k2 * c1) & mask
+        h2 ^= k2
+    if rem > 0:
+        for j in range(min(rem, 8) - 1, -1, -1):
+            k1 = (k1 << 8) | tail[j]
+        k1 = (k1 * c1) & mask
+        k1 = ((k1 << 31) | (k1 >> 33)) & mask
+        k1 = (k1 * c2) & mask
+        h1 ^= k1
+
+    h1 ^= length
+    h2 ^= length
+    h1 = (h1 + h2) & mask
+    h2 = (h2 + h1) & mask
+    for shift, mult in (
+        (33, 0xFF51AFD7ED558CCD),
+        (33, 0xC4CEB9FE1A85EC53),
+        (33, 1),
+    ):
+        h1 ^= h1 >> shift
+        h1 = (h1 * mult) & mask
+        h2 ^= h2 >> shift
+        h2 = (h2 * mult) & mask
+    h1 = (h1 + h2) & mask
+    h2 = (h2 + h1) & mask
+    return h1, h2
+
 
 if TYPE_CHECKING:
     from vllm.v1.request import Request
@@ -146,11 +216,26 @@ class RequestHasher:
     # engine is configured and every connector builds its hashers from that one
     # config, so a class default keeps the construction sites unchanged.
     num_hash_lookahead_tokens: int = 0
+    block_hash_algo: str = "mmh3"
 
     @classmethod
-    def configure(cls, num_hash_lookahead_tokens: int) -> None:
-        """Bind the engine's hash lookahead for every hasher built afterwards."""
+    def configure(
+        cls,
+        num_hash_lookahead_tokens: int,
+        *,
+        block_hash_algo: str | None = None,
+    ) -> None:
+        """Bind engine-level hashing settings for hashers built afterwards."""
         cls.num_hash_lookahead_tokens = max(int(num_hash_lookahead_tokens), 0)
+        if block_hash_algo is not None:
+            algo = str(block_hash_algo).strip().lower()
+            supported = globals().get("_SUPPORTED_BLOCK_HASH_ALGOS", ("mmh3", "md5"))
+            if algo not in supported:
+                raise ValueError(
+                    f"Unsupported block_hash_algo={block_hash_algo!r}; "
+                    f"expected one of {supported}."
+                )
+            cls.block_hash_algo = algo
 
     def __init__(self, meta: str):
         self.meta_bytes = meta.encode("utf-8")
@@ -217,21 +302,39 @@ class RequestHasher:
         initial_hash: bytes | None = None,
         num_hash_lookahead_tokens: int | None = None,
         cache_size: int = 0,
+        algo: str | None = None,
     ) -> Callable[["Request"], list[bytes]]:
         """Bind a reusable request hasher to one block size and chain root.
 
         When ``cache_size > 0``, caches ``(parent_hash, block_tokens[, extra_keys])``
         transitions in a bounded LRU map so repeated multi-turn prompts and
-        shared prefixes skip redundant pickling and MD5 hashing.
+        shared prefixes skip redundant pickling and MD5 hashing on the slow path.
         """
         if block_size <= 0:
             raise ValueError(f"block_size must be positive, got {block_size}.")
         if cache_size < 0:
             raise ValueError(f"cache_size must be non-negative, got {cache_size}.")
 
+        resolved_algo = (
+            self.block_hash_algo if algo is None else str(algo).strip().lower()
+        )
+        supported = globals().get("_SUPPORTED_BLOCK_HASH_ALGOS", ("mmh3", "md5"))
+        if resolved_algo not in supported:
+            raise ValueError(
+                f"Unsupported block_hash_algo={resolved_algo!r}; "
+                f"expected one of {supported}."
+            )
+
         root = self.seed if initial_hash is None else initial_hash
-        binary_meta = self.meta_bytes + b"UCM_BLOCK_U32_V1"
-        binary_base_md5 = hashlib.md5(binary_meta)
+        use_mmh3 = resolved_algo == "mmh3"
+        binary_meta = self.meta_bytes + (
+            b"UCM_BLOCK_U32_MMH3_V1" if use_mmh3 else b"UCM_BLOCK_U32_V1"
+        )
+        binary_base_md5 = None if use_mmh3 else hashlib.md5(binary_meta)
+        mmh3_fn = globals().get("_mmh3_x64_128")
+        mmh3_seeds = (
+            mmh3_fn(binary_meta, 0, 0) if (use_mmh3 and mmh3_fn is not None) else None
+        )
         hot_cache: dict[tuple[Any, ...], bytes] | None = {} if cache_size > 0 else None
         cold_cache: dict[tuple[Any, ...], bytes] = {}
         gen_cap = max(1, (cache_size + 1) // 2) if cache_size > 0 else 0
@@ -275,15 +378,18 @@ class RequestHasher:
                 )
                 if full_end <= first_start:
                     return []
+                # Unwrap vLLM ConstantList to its backing Python list for O(1) access.
+                raw_tokens = getattr(token_ids, "_x", token_ids)
                 cpp_hasher = globals().get("_ucmhasher")
                 if cpp_hasher is not None:
                     cpp_result = cpp_hasher.hash_block_tokens_u32(
                         binary_meta,
                         parent,
-                        token_ids,
+                        raw_tokens,
                         first_start,
                         full_end,
                         block_size,
+                        resolved_algo,
                     )
                     if cpp_result is not None:
                         return cpp_result
@@ -291,7 +397,7 @@ class RequestHasher:
                 if array_mod is not None:
                     try:
                         tok_array = array_mod.array(
-                            "I", token_ids[first_start:full_end]
+                            "I", raw_tokens[first_start:full_end]
                         )
                     except (OverflowError, TypeError):
                         tok_array = None
@@ -303,13 +409,26 @@ class RequestHasher:
                         step = block_size * 4
                         fast_hashes: list[bytes] = []
                         cur_parent = parent
-                        for off in range(0, len(raw), step):
-                            h = binary_base_md5.copy()
-                            h.update(cur_parent)
-                            h.update(raw[off : off + step])
-                            cur_parent = h.digest()
-                            fast_hashes.append(cur_parent)
-                        return fast_hashes
+                        if use_mmh3 and mmh3_seeds is not None and mmh3_fn is not None:
+                            struct_mod = globals().get("struct")
+                            s1, s2 = mmh3_seeds
+                            for off in range(0, len(raw), step):
+                                h1, h2 = mmh3_fn(
+                                    cur_parent + bytes(raw[off : off + step]),
+                                    s1,
+                                    s2,
+                                )
+                                cur_parent = struct_mod.pack("<2Q", h1, h2)
+                                fast_hashes.append(cur_parent)
+                            return fast_hashes
+                        if binary_base_md5 is not None:
+                            for off in range(0, len(raw), step):
+                                h = binary_base_md5.copy()
+                                h.update(cur_parent)
+                                h.update(raw[off : off + step])
+                                cur_parent = h.digest()
+                                fast_hashes.append(cur_parent)
+                            return fast_hashes
 
             curr_mm_idx = 0
             block_hashes: list[bytes] = []

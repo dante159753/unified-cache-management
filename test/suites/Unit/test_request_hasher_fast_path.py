@@ -1,11 +1,13 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Unit tests for the binary fast path and C++ hook in RequestHasher."""
+"""Unit tests for the binary fast path, algo config, and C++ hook in RequestHasher."""
 
 import hashlib
 import struct
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 HASHER_PATH = ROOT / "ucm/integration/vllm/request_hasher.py"
@@ -16,6 +18,19 @@ def _load_hasher_module():
     source = HASHER_PATH.read_text(encoding="utf-8-sig")
     exec(compile(source, str(HASHER_PATH), "exec"), namespace)
     return namespace
+
+
+class _FakeConstantList:
+    """Minimal stand-in for vLLM's ConstantList (wraps a Python list in _x)."""
+
+    def __init__(self, items):
+        self._x = list(items)
+
+    def __len__(self):
+        return len(self._x)
+
+    def __getitem__(self, idx):
+        return self._x[idx]
 
 
 def _make_request(token_ids, **extra):
@@ -30,17 +45,16 @@ def _make_request(token_ids, **extra):
     return SimpleNamespace(**defaults)
 
 
-def test_binary_fast_path_matches_reference_and_incremental_continuation():
+def test_md5_binary_fast_path_matches_reference_and_incremental():
     mod = _load_hasher_module()
     mod["_ucmhasher"] = None
     hasher = mod["RequestHasher"]("meta:v1")
-    block_hasher = hasher.make_request_block_hasher(4, b"init-7b")
+    block_hasher = hasher.make_request_block_hasher(4, b"init-7b", algo="md5")
 
     tokens = list(range(10, 29))  # 4 full blocks + 3 trailing tokens
     full = block_hasher(_make_request(tokens))
     assert len(full) == 4
 
-    # Verify exact wire format: MD5(meta || b"UCM_BLOCK_U32_V1" || parent || le_u32[4]).
     parent = b"init-7b"
     expected = []
     for start in range(0, 16, 4):
@@ -51,34 +65,79 @@ def test_binary_fast_path_matches_reference_and_incremental_continuation():
         expected.append(parent)
     assert full == expected
 
-    # Incremental continuation must match full hashing block-for-block.
-    prefix = block_hasher(_make_request(tokens[:10]))  # 2 full blocks
+    prefix = block_hasher(_make_request(tokens[:10]))
     assert prefix == full[:2]
     tail = block_hasher(_make_request(tokens), prev_block_hashes=prefix)
     assert tail == full[2:]
     assert block_hasher(_make_request(tokens[:18]), prev_block_hashes=full) == []
 
 
-def test_cpp_hook_invoked_and_falls_back_on_none():
+def test_mmh3_default_fast_path_incremental_and_domain_isolation():
+    mod = _load_hasher_module()
+    mod["_ucmhasher"] = None
+    hasher = mod["RequestHasher"]("meta:v1")
+    mmh3_hasher = hasher.make_request_block_hasher(4, b"init-7b")
+    md5_hasher = hasher.make_request_block_hasher(4, b"init-7b", algo="md5")
+
+    tokens = list(range(10, 29))
+    mmh3_full = mmh3_hasher(_make_request(_FakeConstantList(tokens)))
+    md5_full = md5_hasher(_make_request(tokens))
+    assert len(mmh3_full) == 4
+    assert all(len(h) == 16 for h in mmh3_full)
+    assert mmh3_full != md5_full
+
+    # Incremental continuation with mmh3 must match full hashing block-for-block.
+    prefix = mmh3_hasher(_make_request(tokens[:10]))
+    assert prefix == mmh3_full[:2]
+    assert mmh3_hasher(_make_request(tokens), prev_block_hashes=prefix) == mmh3_full[2:]
+
+
+def test_configure_block_hash_algo_and_validation():
+    mod = _load_hasher_module()
+    mod["_ucmhasher"] = None
+    cls = mod["RequestHasher"]
+    cls.configure(0, block_hash_algo="md5")
+    assert cls.block_hash_algo == "md5"
+    h = cls("meta:cfg")
+    assert h.make_request_block_hasher(4)(_make_request(list(range(8)))) == (
+        h.make_request_block_hasher(4, algo="md5")(_make_request(list(range(8))))
+    )
+    cls.configure(0, block_hash_algo="mmh3")
+    assert cls.block_hash_algo == "mmh3"
+    with pytest.raises(ValueError, match="Unsupported block_hash_algo"):
+        cls.configure(0, block_hash_algo="unknown")
+
+
+def test_cpp_hook_unwraps_constant_list_forwards_algo_and_falls_back():
     mod = _load_hasher_module()
     calls = []
 
-    def fake_cpp(meta_bytes, parent_hash, token_ids, start, end, block_size):
-        calls.append((meta_bytes, parent_hash, start, end, block_size))
+    def fake_cpp(meta_bytes, parent_hash, token_ids, start, end, block_size, algo):
+        calls.append(
+            (meta_bytes, parent_hash, type(token_ids), start, end, block_size, algo)
+        )
         if any(t < 0 or t > 0xFFFFFFFF for t in token_ids[start:end]):
             return None
         return [b"\xab" * 16 for _ in range((end - start) // block_size)]
 
     mod["_ucmhasher"] = SimpleNamespace(hash_block_tokens_u32=fake_cpp)
     hasher = mod["RequestHasher"]("meta:cpp")
-    block_hasher = hasher.make_request_block_hasher(4)
+    mmh3_hasher = hasher.make_request_block_hasher(4)
 
-    res = block_hasher(_make_request(list(range(9))))
+    res = mmh3_hasher(_make_request(_FakeConstantList(range(9))))
     assert res == [b"\xab" * 16, b"\xab" * 16]
-    assert calls == [(b"meta:cppUCM_BLOCK_U32_V1", hasher.seed, 0, 8, 4)]
+    assert calls == [
+        (b"meta:cppUCM_BLOCK_U32_MMH3_V1", hasher.seed, list, 0, 8, 4, "mmh3")
+    ]
+
+    # Explicit md5 selection forwards algo="md5" with the MD5 tag.
+    calls.clear()
+    md5_hasher = hasher.make_request_block_hasher(4, algo="md5")
+    md5_hasher(_make_request(list(range(9))))
+    assert calls == [(b"meta:cppUCM_BLOCK_U32_V1", hasher.seed, list, 0, 8, 4, "md5")]
 
     # Negative token causes C++ hook to return None and Python to fall back safely.
-    neg_res = block_hasher(_make_request([-1, 2, 3, 4]))
+    neg_res = mmh3_hasher(_make_request([-1, 2, 3, 4]))
     assert len(neg_res) == 1
     assert neg_res[0] != b"\xab" * 16
 
