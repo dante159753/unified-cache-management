@@ -194,3 +194,88 @@ def test_opaque_sequence_slices_only_incremental_window():
     assert res2 == [b"\xcd" * 16]
     assert req.all_token_ids.slices == []
     assert calls == [(list, 20, 16, 20, 4, "mmh3")]
+
+
+def test_pd_prompt_hash_handoff_continues_exact_decode_chain():
+    mod = _load_hasher_module()
+    cls = mod["RequestHasher"]
+    cls.configure(0, block_hash_algo="mmh3")
+    hasher = cls("meta:pd-handoff")
+    block_hasher = hasher.make_request_block_hasher(4)
+    build_params = mod["build_prompt_hash_transfer_params"]
+    restore_hashes = mod["restore_prompt_hashes_from_transfer_params"]
+
+    prompt_tokens = list(range(100, 114))  # 14 tokens -> 3 full blocks (12 tokens)
+    decode_tokens = list(range(200, 210))  # +10 decode tokens -> 24 total -> 6 blocks
+    full_tokens = prompt_tokens + decode_tokens
+
+    p_req = _make_request(
+        prompt_tokens,
+        num_prompt_tokens=len(prompt_tokens),
+        num_tokens=len(prompt_tokens),
+        kv_transfer_params={"do_remote_decode": True},
+    )
+    p_hashes = block_hasher(p_req)
+    assert len(p_hashes) == 3
+
+    txfer = build_params(p_req, p_hashes, 4, hasher)
+    assert txfer == {
+        "ucm_prompt_last_hash": p_hashes[2].hex(),
+        "ucm_prompt_num_blocks": 3,
+        "ucm_hash_block_size": 4,
+        "ucm_hash_algo": "mmh3",
+    }
+
+    # D side receives the prompt + kv_transfer_params, restores prefix without
+    # rehashing prompt blocks, and continues hashing decode blocks bit-for-bit.
+    d_req = _make_request(
+        full_tokens,
+        num_prompt_tokens=len(prompt_tokens),
+        num_tokens=len(full_tokens),
+        kv_transfer_params=dict(txfer),
+    )
+    restored = restore_hashes(d_req, 4, hasher)
+    assert restored == [b"", b"", p_hashes[2]]
+    restored.extend(block_hasher(d_req, restored))
+
+    expected_full = block_hasher(_make_request(full_tokens))
+    assert len(restored) == len(expected_full) == 6
+    assert restored[2:] == expected_full[2:]
+
+
+def test_pd_prompt_hash_handoff_guards():
+    mod = _load_hasher_module()
+    cls = mod["RequestHasher"]
+    cls.configure(0, block_hash_algo="mmh3")
+    hasher = cls("meta:pd-guards")
+    build_params = mod["build_prompt_hash_transfer_params"]
+    restore_hashes = mod["restore_prompt_hashes_from_transfer_params"]
+
+    hashes = [b"\xaa" * 16, b"\xbb" * 16]
+    # Non-remote-decode request must not emit transfer params.
+    local_req = _make_request(
+        list(range(8)), num_prompt_tokens=8, num_tokens=8, kv_transfer_params=None
+    )
+    assert build_params(local_req, hashes, 4, hasher) is None
+
+    # Algo / block_size / num_blocks mismatch must return None for safe fallback.
+    good_txfer = {
+        "ucm_prompt_last_hash": hashes[1].hex(),
+        "ucm_prompt_num_blocks": 2,
+        "ucm_hash_block_size": 4,
+        "ucm_hash_algo": "mmh3",
+    }
+    d_req = _make_request(
+        list(range(8)),
+        num_prompt_tokens=8,
+        num_tokens=8,
+        kv_transfer_params=good_txfer,
+    )
+    assert restore_hashes(d_req, 4, hasher) == [b"", hashes[1]]
+    assert restore_hashes(d_req, 8, hasher) is None
+    cls.configure(0, block_hash_algo="md5")
+    md5_hasher = cls("meta:pd-guards")
+    assert restore_hashes(d_req, 4, md5_hasher) is None
+    cls.configure(1, block_hash_algo="mmh3")
+    lookahead_hasher = cls("meta:pd-guards")
+    assert restore_hashes(d_req, 4, lookahead_hasher) is None

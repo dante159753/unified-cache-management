@@ -27,7 +27,11 @@ except ImportError:  # Older vLLM versions do not expose this helper.
 from ucm.integration.vllm.cache_config import configure_cache_capacity
 from ucm.integration.vllm.device import create_device
 from ucm.integration.vllm.kv_cache_metadata import export_kv_cache_metadata
-from ucm.integration.vllm.request_hasher import RequestHasher
+from ucm.integration.vllm.request_hasher import (
+    RequestHasher,
+    build_prompt_hash_transfer_params,
+    restore_prompt_hashes_from_transfer_params,
+)
 from ucm.integration.vllm.ucm_connector import (
     KVConnectorTransferResults,
     UCMDirectConnector,
@@ -2360,8 +2364,21 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
             ):
                 return 0, False
             assert self.request_block_hasher is not None
+            canonical_hashes = restore_prompt_hashes_from_transfer_params(
+                request,
+                self.hash_block_size,
+                getattr(self, "request_hasher", None),
+            )
             try:
-                canonical_hashes = self.request_block_hasher(request)
+                if canonical_hashes is None:
+                    canonical_hashes = self.request_block_hasher(request)
+                elif (
+                    len(request.all_token_ids)
+                    >= (len(canonical_hashes) + 1) * self.hash_block_size
+                ):
+                    canonical_hashes.extend(
+                        self.request_block_hasher(request, canonical_hashes)
+                    )
             except Exception as e:
                 logger.error(
                     f"request {request.request_id} hash error. "
@@ -2971,6 +2988,17 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
         if already_async:
             self._async_dump_req_ids.discard(request.request_id)
 
+        kv_transfer_params = None
+        if not getattr(self, "_is_kv_consumer", False):
+            req_meta_for_handoff = self.requests_meta.get(request.request_id)
+            if req_meta_for_handoff is not None:
+                kv_transfer_params = build_prompt_hash_transfer_params(
+                    request,
+                    req_meta_for_handoff.ucm_block_ids,
+                    self.hash_block_size,
+                    getattr(self, "request_hasher", None),
+                )
+
         if getattr(self, "use_decode_offload", False):
             req_meta = self.requests_meta.get(request.request_id)
             if req_meta is not None and req_meta.request is not None:
@@ -3130,12 +3158,12 @@ class UCMFAWAConnector(UCMDirectConnector, SupportsHMA):
                                     and use_wa_tail_only,
                                 ),
                             )
-                            return True, None
+                            return True, kv_transfer_params
 
         if already_async:
             self._queue_final_dump_dispatch(request.request_id)
-            return True, None
-        return False, None
+            return True, kv_transfer_params
+        return False, kv_transfer_params
 
     def _submit_load_task(
         self,
