@@ -310,6 +310,12 @@ def apply_all_patches() -> None:
         if (int(major), int(minor)) >= (0, 30):
             import ucm.integration.vllm.patch.v0300.multi_connector_handshake_patch
 
+        if version == "0.30.0" and os.environ.get(
+            "UCM_DP_PREFILL_HOLD_ENABLE", ""
+        ).strip().lower() in ("1", "true", "yes", "on"):
+            logger.info("UCM patching vllm 0.30.0 for cross-DP prefill hold...")
+            import ucm.integration.vllm.patch.v0300.dp_prefill_hold_patch
+
         # vllm_ascend patches
         # Disable CpuAlloc.bind_memory BEFORE any cpu_binding_patch so that
         # bind_memory is a no-op before bind_threads replacement is installed.
